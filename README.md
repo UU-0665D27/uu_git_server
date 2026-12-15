@@ -1,6 +1,6 @@
 # uu-git-server
 
-Лёгкий self-hosted Git-сервер на Rust с поддержкой **HTTP(S) Smart Protocol** и **SSH**, песочницей для git-процессов (Landlock + seccomp), веб-интерфейсом с регистрацией и хранением пользователей и метаданных репозиториев в **MongoDB**.
+Лёгкий self-hosted Git-сервер на Rust с поддержкой **HTTP(S) Smart Protocol** и **SSH**, веб-интерфейсом с регистрацией и хранением пользователей и метаданных репозиториев в **MongoDB**. Клонирование и fetch по HTTP обслуживаются нативно через `gix`, без запуска системного `git`.
 
 ## Возможности
 
@@ -18,7 +18,8 @@
   - Видимость можно переключить на странице настроек репозитория (`/repo/:owner/:repo/settings`) или через REST API. Коллабораторы управляются через REST API: `POST /api/repo/:owner/:repo/collaborators`, `DELETE /api/repo/:owner/:repo/collaborators/:username`; видимость также доступна через `POST /api/repo/:owner/:repo/visibility`.
 - 🚫 **Контроль доступа на запись**: `git push` разрешён только владельцу репозитория (сегмент `owner` в пути должен совпадать с именем аутентифицированного пользователя). Коллаборанты пока имеют только доступ на чтение.
 - 🗄️ **MongoDB**: пользователи (коллекция `users`) и метаданные репозиториев (коллекция `repo_metadata`). Старые файлы `users/*.json` и `.repo-config` автоматически импортируются при первом запуске, если соответствующих документов ещё нет.
-- 🛡 **Песочница для git-процесса**: каждый вызов `git upload-pack` / `git receive-pack` запускается под **Landlock** и **seccomp**.
+- ⚡ **Нативный clone/fetch по HTTP**: ref advertisement и `git-upload-pack` реализованы на `gix` (протокол v0, `multi_ack_detailed`, `no-done`, `side-band-64k`, `ofs-delta`) — системный `git` для чтения не запускается.
+- 🛡 **Песочница для оставшихся git-процессов**: `git receive-pack` (push по HTTP) и обе операции по SSH запускаются под **Landlock** и **seccomp**.
 - ⚙️ **Конфигурация через `config.toml`** с автогенерацией дефолтного файла при первом запуске.
 
 ## Архитектура
@@ -32,9 +33,10 @@ repo_meta.rs       — метаданные репозиториев в MongoDB:
 git/
   create_bare_repo.rs — явное создание bare-репозитория
 web/
-  mod.rs            — Git Smart HTTP: Basic Auth, проверка доступа, запуск git в песочнице
-  handshake.rs      — обработка GET .../info/refs через gix
-  gitseccomp.rs     — список syscall для HTTP-ветки
+  mod.rs            — Git Smart HTTP: Basic Auth, проверка доступа, push через git в песочнице
+  handshake.rs      — ref advertisement (GET .../info/refs) нативно через gix
+  upload_pack.rs    — нативный git-upload-pack (clone/fetch) на gix
+  gitseccomp.rs     — список syscall для HTTP-ветки (только receive-pack)
   gui/
     mod.rs          — регистрация/логин, дашборд, создание репо, API видимости/коллаборантов
     repos.rs        — сканирование каталогов репозиториев, список языков и время обновления
@@ -198,7 +200,7 @@ git clone ssh://public@localhost:2222/alice/myrepo.git
 - **Авторизация на запись**: первый сегмент пути (`owner`) должен совпадать с именем аутентифицированного пользователя; иначе push отклоняется.
   - По HTTP — `403 Forbidden` с телом `Push access denied: you are not the repository owner`.
   - По SSH — `channel_success`, затем pkt-line `ERR Push access denied: not the repository owner`, `exit_status` 1, `eof` и `close`. Это сделано намеренно: `channel_failure` рвёт канал раньше, чем git-клиент читает текст ошибки.
-- **Изоляция git-процесса**:
+- **Изоляция git-процесса** (только для `receive-pack` и SSH):
   - **Landlock** ограничивает файловый доступ путём репозитория, системными библиотеками/бинарниками и конфигами git.
   - **seccomp** разрешает только явный белый список syscall.
 - **Валидация путей** защищает от path traversal (`..`, лишние сегменты, нулевые байты) в HTTP- и SSH-обработчиках. Имена пользователей и репозиториев при регистрации/создании ограничены безопасным алфавитом.
@@ -207,6 +209,8 @@ git clone ssh://public@localhost:2222/alice/myrepo.git
 
 ## Известные ограничения / TODO
 
+- HTTP clone/fetch пока поддерживает только протокол v0 и не умеет shallow/partial fetch: `git clone --depth`, `--filter`, `--shallow-*` отклоняются клиентом, так как сервер не объявляет эти возможности.
+- Каждый fetch по HTTP отдаёт пак со всеми объектами, достижимыми из запрошенных `want` (клиентские `have` не сокращают пак). Это корректно, но не экономит трафик на больших репозиториях.
 - Нет CLI для добавления SSH-ключей — ключи правятся в MongoDB вручную.
 - Пока нет организаций и ролей; доступ выдаётся отдельным пользователям-коллаборантам.
 - Коллаборанты имеют только доступ на чтение (push только владельцу).

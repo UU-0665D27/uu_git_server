@@ -1,11 +1,11 @@
 pub mod gitseccomp;
 pub mod gui;
 pub mod handshake;
+pub mod upload_pack;
 
 use crate::{
     auth::{BasicAuth, User, unauthorized_response},
-    get_repos_base,
-    log_headers,
+    get_repos_base, log_headers,
     repo_meta::RepositoryMetadataManager,
     sec::seccomp::setup_seccomp,
     validate::parse_repo_path,
@@ -183,41 +183,43 @@ pub async fn handler(
     }
 
     if is_receive || is_upload {
-        let service = if is_receive {
-            "receive-pack"
-        } else {
-            "upload-pack"
-        };
-        return Ok(handle_git_pack(service, &normalized_repo_path, body, &repos_base).await);
+        if is_upload {
+            let full_repo_path = repos_base.join(owner).join(repo_name);
+            if !full_repo_path.is_dir() {
+                warn!("upload-pack requested for nonexistent repo: {normalized_repo_path}");
+                return Err(HandlerError::NotFound("Repository not found"));
+            }
+            let body_vec = body.to_vec();
+            let result =
+                spawn_blocking(move || upload_pack::handle(&full_repo_path, &body_vec)).await;
+            return Ok(upload_pack::into_response(result));
+        }
+        return Ok(handle_receive_pack(&normalized_repo_path, body, &repos_base).await);
     }
 
     Ok((StatusCode::OK, "OK").into_response())
 }
 
-// -------------------- Обработчик Git Pack (С ИСПРАВЛЕННЫМ STDIN) --------------------
-pub async fn handle_git_pack(
-    service: &str,
-    repo_path: &str,
-    body: Bytes,
-    repos_base: &FsPath,
-) -> Response {
+// -------------------- Приём пака (push) --------------------
+// Push пока обслуживает системный `git receive-pack`: нативный unpack, проверка
+// связности и атомарное обновление refs ещё не реализованы (см. AGENTS.md).
+async fn handle_receive_pack(repo_path: &str, body: Bytes, repos_base: &FsPath) -> Response {
     let Some((owner, repo)) = parse_repo_path(repo_path) else {
         return (StatusCode::NOT_FOUND, "Repository not found").into_response();
     };
     let full_repo_path = repos_base.join(owner).join(repo);
 
     if !full_repo_path.is_dir() {
-        warn!("{service} requested for nonexistent repo: {repo_path}");
+        warn!("receive-pack requested for nonexistent repo: {repo_path}");
         return (StatusCode::NOT_FOUND, "Repository not found").into_response();
     }
 
     let full_repo_path_str = full_repo_path.to_string_lossy().to_string();
-    let service_owned = service.to_string();
-    let body_vec = body.to_vec(); // Теперь это используется для записи в stdin
+    let body_vec = body.to_vec();
 
     let result = spawn_blocking(move || {
         let mut cmd = Command::new("/usr/bin/git");
-        cmd.arg(&service_owned)
+        cmd.arg("receive-pack")
             .arg("--stateless-rpc")
             .arg(&full_repo_path_str)
             .stdin(Stdio::piped())
@@ -225,7 +227,7 @@ pub async fn handle_git_pack(
             .stderr(Stdio::piped());
 
         unsafe {
-            // 2. PRE_EXEC (дочерний процесс, ДО exec)
+            // PRE_EXEC (дочерний процесс, ДО exec)
             cmd.pre_exec(move || {
                 let repo_fd = File::open(&full_repo_path_str)
                     .map_err(|e| Error::other(format!("Failed to open repo dir: {e}")))?;
@@ -237,7 +239,6 @@ pub async fn handle_git_pack(
             });
         }
 
-        // 3. ЗАПУСК И ЗАПИСЬ В STDIN
         let mut child = cmd.spawn()?;
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -254,8 +255,7 @@ pub async fn handle_git_pack(
             if !output.status.success() {
                 let stderr_str = String::from_utf8_lossy(&output.stderr);
                 warn!(
-                    "Git {} failed (status {:?}): {}",
-                    service,
+                    "Git receive-pack failed (status {:?}): {}",
                     output.status.code(),
                     stderr_str
                 );
@@ -269,24 +269,20 @@ pub async fn handle_git_pack(
 
             if !output.stderr.is_empty() {
                 warn!(
-                    "Git {} stderr: {:?}",
-                    service,
+                    "Git receive-pack stderr: {:?}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
 
-            debug!("Git {} stdout len: {}", service, output.stdout.len());
-
-            let content_type = if service == "receive-pack" {
-                "application/x-git-receive-pack-result"
-            } else {
-                "application/x-git-upload-pack-result"
-            };
+            debug!("Git receive-pack stdout len: {}", output.stdout.len());
 
             (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, content_type),
+                    (
+                        header::CONTENT_TYPE,
+                        "application/x-git-receive-pack-result",
+                    ),
                     (header::CACHE_CONTROL, "no-cache"),
                 ],
                 output.stdout,
@@ -294,7 +290,7 @@ pub async fn handle_git_pack(
                 .into_response()
         }
         Err(e) => {
-            warn!("Git {} execution failed: {}", service, e);
+            warn!("Git receive-pack execution failed: {}", e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
         }
     }

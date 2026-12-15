@@ -3,6 +3,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use gix::{ObjectId, objs::Kind};
 use gix_packetline::blocking_io::{Writer, encode};
 use std::{io::Write, path::Path};
 use tracing::{debug, warn};
@@ -27,10 +28,7 @@ pub fn handshake(repos_base: &Path, service_str: &str, repo_path: &str) -> Optio
         );
     }
 
-    // Упрощенная обработка ошибки через .ok()?
     let repo = gix::discover(&full_repo_path).ok()?;
-
-    // Использование оператора ? вместо let...else (требование clippy::question_mark)
     let response_body = build_advertisement_body(&repo, service_str)?;
 
     debug!("Generated native gix advertisement for {}", service_str);
@@ -54,6 +52,18 @@ pub fn handshake(repos_base: &Path, service_str: &str, repo_path: &str) -> Optio
     )
 }
 
+/// Объявить клиенту только те возможности, которые сервер действительно реализует.
+fn capabilities(service_str: &str) -> String {
+    let agent = concat!("agent=uu_git_server/", env!("CARGO_PKG_VERSION"));
+    if service_str == "git-upload-pack" {
+        format!("multi_ack_detailed no-done side-band-64k ofs-delta object-format=sha1 {agent}")
+    } else {
+        format!(
+            "report-status delete-refs side-band-64k quiet atomic push-options object-format=sha1 {agent}"
+        )
+    }
+}
+
 /// Выделено в отдельную функцию для соблюдения лимита `clippy::too_many_lines` (100 строк)
 /// и принципа единственной ответственности (SRP).
 fn build_advertisement_body(repo: &gix::Repository, service_str: &str) -> Option<Vec<u8>> {
@@ -63,6 +73,7 @@ fn build_advertisement_body(repo: &gix::Repository, service_str: &str) -> Option
     refs.sort_by(|a, b| a.name().as_bstr().cmp(b.name().as_bstr()));
 
     let refs_len = refs.len();
+    let capabilities = capabilities(service_str);
 
     let mut writer = Writer::new(Vec::new());
 
@@ -70,50 +81,65 @@ fn build_advertisement_body(repo: &gix::Repository, service_str: &str) -> Option
     writer.write_all(service_line.as_bytes()).ok()?;
     encode::flush_to_write(writer.inner_mut()).ok()?;
 
-    let caps = if service_str == "git-upload-pack" {
-        "multi_ack thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag multi_ack_detailed object-format=sha1 agent=gitoxide/0.89.0"
-    } else {
-        "report-status delete-refs side-band-64k quiet atomic push-options object-format=sha1 agent=gitoxide/0.89.0"
-    };
-
-    // ИСПРАВЛЕНИЕ 1: используем if let как выражение для инициализации (clippy::useless_let_if_seq)
-    let mut first = if let Ok(head_id) = repo.head_id() {
-        // ИСПРАВЛЕНИЕ 2: инлайним переменные в format! (clippy::uninlined_format_args)
-        let line = format!("{head_id} HEAD\0{caps}\n");
+    let mut advertised = if let Ok(head_id) = repo.head_id() {
+        let line = format!("{} HEAD\0{capabilities}\n", head_id.detach());
         writer.write_all(line.as_bytes()).ok()?;
-        false
-    } else {
         true
+    } else {
+        false
     };
 
     for named_ref in refs {
-        let ref_name_owned = named_ref.name().as_bstr().to_owned();
-        let ref_name_lossy = String::from_utf8_lossy(&ref_name_owned);
-
-        if ref_name_lossy == "HEAD" {
+        let name = named_ref.name().as_bstr().to_owned();
+        if name == "HEAD" {
             continue;
         }
-
-        let target_id = named_ref.into_fully_peeled_id().map_or_else(
-            |_| "0000000000000000000000000000000000000000".to_string(),
-            |id| id.to_string(),
-        );
-
-        let line = if first {
-            first = false;
-            format!("{target_id} {ref_name_lossy}\0{caps}\n")
-        } else {
-            format!("{target_id} {ref_name_lossy}\n")
+        // Символические ссылки (кроме HEAD) клиенту не нужны.
+        let Some(id) = named_ref.try_id() else {
+            continue;
         };
+        let target = id.detach();
+        let name = String::from_utf8_lossy(&name);
 
+        let line = if advertised {
+            format!("{target} {name}\n")
+        } else {
+            format!("{target} {name}\0{capabilities}\n")
+        };
+        writer.write_all(line.as_bytes()).ok()?;
+        advertised = true;
+
+        if let Some(peeled) = peel_annotated_tag(repo, target) {
+            let line = format!("{peeled} {name}^{{}}\n");
+            writer.write_all(line.as_bytes()).ok()?;
+        }
+    }
+
+    if !advertised {
+        // Пустой репозиторий: без псевдо-ссылки клиент не увидит capability.
+        let null = repo.object_hash().null();
+        let line = format!("{null} capabilities^{{}}\0{capabilities}\n");
         writer.write_all(line.as_bytes()).ok()?;
     }
 
     encode::flush_to_write(writer.inner_mut()).ok()?;
 
-    // ИСПРАВЛЕНИЕ 3: инлайним переменные в debug! макросе
     debug!("Included HEAD + {refs_len} refs in advertisement");
     Some(writer.into_inner())
+}
+
+/// Полностью развернуть аннотированный тег до объекта, на который он указывает.
+fn peel_annotated_tag(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
+    let mut current = id;
+    let mut peeled = None;
+    while let Ok(object) = repo.find_object(current) {
+        if object.kind != Kind::Tag {
+            break;
+        }
+        current = object.try_into_tag().ok()?.target_id().ok()?.detach();
+        peeled = Some(current);
+    }
+    peeled
 }
 
 #[cfg(test)]
@@ -139,5 +165,45 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn empty_repository_advertises_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("alice/repo");
+        gix::init_bare(&repo_dir).unwrap();
+
+        let response = handshake(dir.path(), "git-upload-pack", "alice/repo")
+            .expect("empty repo must produce an advertisement");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+
+        assert!(text.contains("capabilities^{}"), "got: {text}");
+        assert!(text.contains("side-band-64k"));
+        assert!(text.contains("multi_ack_detailed"));
+        assert!(text.contains("no-done"));
+    }
+
+    #[test]
+    fn upload_pack_does_not_advertise_unsupported_features() {
+        let capabilities = capabilities("git-upload-pack");
+        for unsupported in [
+            "thin-pack",
+            "shallow",
+            "deepen-since",
+            "deepen-not",
+            "include-tag",
+        ] {
+            assert!(
+                !capabilities.contains(unsupported),
+                "must not advertise {unsupported}: {capabilities}"
+            );
+        }
+        assert!(capabilities.contains("multi_ack_detailed"));
+        assert!(capabilities.contains("no-done"));
+        assert!(capabilities.contains("side-band-64k"));
+        assert!(capabilities.contains("ofs-delta"));
     }
 }

@@ -12,6 +12,8 @@ axum = { version = "0.8.9", features = ["macros", "multipart"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
 gix = "0.91.0"
+# `generate` включает `gix_pack::data::output` — генерацию паков для нативного upload-pack.
+gix-pack = { version = "0.78.0", default-features = false, features = ["generate"] }
 gix-object = "0.67.0"
 gix-packetline = "0.24.2"
 gix-protocol = { version = "0.69.0", features = ["handshake"] }
