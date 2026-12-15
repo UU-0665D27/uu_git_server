@@ -4,11 +4,11 @@ pub mod handshake;
 
 use crate::{
     auth::{BasicAuth, User, unauthorized_response},
-    get_repos_base, get_users_dir,
-    git::ensure_bare_repo::ensure_bare_repo,
+    get_repos_base,
     log_headers,
     repo_meta::RepositoryMetadataManager,
     sec::seccomp::setup_seccomp,
+    validate::parse_repo_path,
     web::gitseccomp::SYSCALLS,
 };
 use axum::{
@@ -25,6 +25,7 @@ use std::{
     io::{Error, Write},
     net::SocketAddr,
     os::unix::process::CommandExt,
+    path::Path as FsPath,
     process::{Command, Stdio},
 };
 use tokio::task::spawn_blocking;
@@ -39,6 +40,7 @@ pub enum HandlerError {
     Unauthorized,
     BadRequest(&'static str),
     Forbidden(&'static str),
+    NotFound(&'static str),
 }
 
 impl IntoResponse for HandlerError {
@@ -57,13 +59,24 @@ impl IntoResponse for HandlerError {
                 msg,
             )
                 .into_response(),
+            Self::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain")],
+                msg,
+            )
+                .into_response(),
         }
     }
 }
 
-fn verify_auth(auth: &BasicAuth) -> Result<(), HandlerError> {
-    let users_dir = get_users_dir();
-    let user_opt = User::load(&auth.username, &users_dir);
+async fn verify_auth(auth: &BasicAuth) -> Result<(), HandlerError> {
+    let user_opt = match User::load(&crate::db::get(), &auth.username).await {
+        Ok(user) => user,
+        Err(e) => {
+            warn!("Failed to load user '{}': {e}", auth.username);
+            None
+        }
+    };
     if !User::verify_password(user_opt.as_ref(), &auth.password) {
         warn!("Auth failed: invalid password for user '{}'", auth.username);
         return Err(HandlerError::Unauthorized);
@@ -71,7 +84,7 @@ fn verify_auth(auth: &BasicAuth) -> Result<(), HandlerError> {
     Ok(())
 }
 
-fn check_authorization(
+async fn check_authorization(
     addr: &SocketAddr,
     auth: &BasicAuth,
     owner: &str,
@@ -85,8 +98,11 @@ fn check_authorization(
 
     info!(%addr, user = %auth.username, repo = format!("{}/{}", owner, repo_name), "Request");
 
-    let metadata_mgr = RepositoryMetadataManager::new(get_repos_base());
-    let can_read = match metadata_mgr.can_access(owner, repo_name, Some(&auth.username)) {
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let can_read = match metadata_mgr
+        .can_access(owner, repo_name, Some(&auth.username))
+        .await
+    {
         Ok(access) => access,
         Err(e) => {
             warn!("Error checking repo access: {}", e);
@@ -95,10 +111,9 @@ fn check_authorization(
     };
 
     if !can_read {
-        warn!(%addr, user = %auth.username, owner = %owner, repo = %repo_name, "Forbidden: no access");
-        return Err(HandlerError::Forbidden(
-            "Access denied: this repository is private",
-        ));
+        warn!(%addr, user = %auth.username, owner = %owner, repo = %repo_name, "Not found or no access");
+        // Не раскрываем существование приватного репозитория.
+        return Err(HandlerError::NotFound("Repository not found"));
     }
 
     if is_push && auth.username != owner {
@@ -112,6 +127,7 @@ fn check_authorization(
 }
 
 // -------------------- HTTP обработчик (ВОССТАНОВЛЕН) --------------------
+#[allow(clippy::implicit_hasher)]
 pub async fn handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     auth: BasicAuth,
@@ -122,7 +138,7 @@ pub async fn handler(
 ) -> Result<impl IntoResponse, HandlerError> {
     debug!(%addr, "connected");
 
-    verify_auth(&auth)?;
+    verify_auth(&auth).await?;
 
     // Простой парсинг пути
     let is_handshake = path.ends_with("/info/refs");
@@ -139,27 +155,31 @@ pub async fn handler(
         &path
     };
 
-    let segments: Vec<&str> = repo_path.split('/').filter(|s| !s.is_empty()).collect();
-    let (owner, repo_name) = if segments.len() >= 2 {
-        (segments[segments.len() - 2], segments[segments.len() - 1])
-    } else {
-        ("", "")
+    let Some((owner, repo_name)) = parse_repo_path(repo_path) else {
+        warn!(%addr, user = %auth.username, "Invalid repository path: {repo_path}");
+        return Err(HandlerError::BadRequest(INVALID_REPO_PATH));
     };
+    let normalized_repo_path = format!("{owner}/{repo_name}");
 
     let is_push = is_receive
         || params
             .get("service")
             .is_some_and(|s| s == "git-receive-pack");
 
-    check_authorization(&addr, &auth, owner, repo_name, is_push)?;
+    check_authorization(&addr, &auth, owner, repo_name, is_push).await?;
 
     if !body.is_empty() {
         debug!("📨 Body size: {} bytes", body.len());
         log_headers(&headers);
     }
 
-    if is_handshake && let Some(response) = handshake(&params, &path) {
-        return Ok(response);
+    let repos_base = get_repos_base();
+
+    if is_handshake {
+        let service_str = params.get("service").map_or("", String::as_str);
+        if let Some(response) = handshake(&repos_base, service_str, &normalized_repo_path) {
+            return Ok(response);
+        }
     }
 
     if is_receive || is_upload {
@@ -168,20 +188,26 @@ pub async fn handler(
         } else {
             "upload-pack"
         };
-        return Ok(handle_git_pack(service, repo_path, body).await);
+        return Ok(handle_git_pack(service, &normalized_repo_path, body, &repos_base).await);
     }
 
     Ok((StatusCode::OK, "OK").into_response())
 }
 
 // -------------------- Обработчик Git Pack (С ИСПРАВЛЕННЫМ STDIN) --------------------
-pub async fn handle_git_pack(service: &str, repo_path: &str, body: Bytes) -> Response {
-    let full_repo_path = get_repos_base().join(repo_path);
+pub async fn handle_git_pack(
+    service: &str,
+    repo_path: &str,
+    body: Bytes,
+    repos_base: &FsPath,
+) -> Response {
+    let Some((owner, repo)) = parse_repo_path(repo_path) else {
+        return (StatusCode::NOT_FOUND, "Repository not found").into_response();
+    };
+    let full_repo_path = repos_base.join(owner).join(repo);
 
-    if service == "receive-pack" {
-        ensure_bare_repo(&full_repo_path);
-    } else if !full_repo_path.is_dir() {
-        warn!("upload-pack requested for nonexistent repo: {}", repo_path);
+    if !full_repo_path.is_dir() {
+        warn!("{service} requested for nonexistent repo: {repo_path}");
         return (StatusCode::NOT_FOUND, "Repository not found").into_response();
     }
 

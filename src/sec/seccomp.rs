@@ -30,7 +30,7 @@ use std::ffi::CString;
 /// # Примеры
 ///
 /// ```rust,no_run
-/// use my_crate::setup_seccomp;
+/// use uu_git_server::sec::seccomp::setup_seccomp;
 ///
 /// // Разрешаем только базовые операции ввода-вывода и завершение процесса
 /// setup_seccomp(&["read", "write", "exit", "exit_group", "sigreturn"]);
@@ -70,11 +70,12 @@ pub fn setup_seccomp(syscalls: &[&str]) {
 /// # Примеры
 ///
 /// ```rust
-/// use my_crate::resolve_syscall;
+/// use uu_git_server::sec::seccomp::resolve_syscall;
 ///
 /// assert!(resolve_syscall("read").is_some());
 /// assert_eq!(resolve_syscall("non_existent_syscall_xyz"), None);
 /// ```
+#[must_use]
 pub fn resolve_syscall(name: &str) -> Option<i32> {
     let c_name = CString::new(name).ok()?;
     let nr = unsafe { seccomp_syscall_resolve_name(c_name.as_ptr()) };

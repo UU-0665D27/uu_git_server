@@ -1,47 +1,38 @@
 #![deny(clippy::all, clippy::pedantic, clippy::nursery, clippy::perf)]
-use crate::config::load_or_create_config;
-use crate::web::handler;
-use axum::{Router, extract::DefaultBodyLimit, http::HeaderMap, routing::any, serve};
-use std::{net::SocketAddr, path::PathBuf, sync::OnceLock};
+
+use axum::{Router, extract::DefaultBodyLimit, routing::any, serve};
+use std::{net::SocketAddr, path::Path};
 use tokio::net::TcpListener;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-
-mod auth;
-mod config;
-mod git;
-mod repo_meta;
-mod sec;
-mod ssh;
-mod web;
-
-// Глобальное хранилище базовой директории
-static REPOS_BASE: OnceLock<PathBuf> = OnceLock::new();
-static USERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+use uu_git_server::{
+    auth, config, config::Config, db, init_repos_base, repo_meta, ssh, web,
+    web::handler,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = load_or_create_config();
-
     // Настройка логирования
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    // Сохраняем базовую директорию в глобальную переменную
-    REPOS_BASE
-        .set(config.repos_base.clone())
-        .expect("REPOS_BASE already set");
+    let config = config::load_or_create_config();
 
-    USERS_DIR
-        .set(config.users_dir.clone())
-        .expect("USERS_DIR already set");
+    // Инициализируем MongoDB и переносим данные из старых файлов, если они есть
+    db::init(&config).await?;
+    // Импорт старых пользователей из фиксированного каталога ./users, если он есть.
+    auth::User::migrate_from_dir(Path::new("users")).await?;
+    repo_meta::RepositoryMetadataManager::migrate_from_files(&config.general.repos_base).await?;
+
+    // Сохраняем базовую директорию в глобальную переменную
+    init_repos_base(config.general.repos_base.clone());
 
     let http_config = config.clone();
-    let ssh_config = config.clone();
+    let ssh_config = config;
 
-    // HTTP сервер
+    // HTTP сервер: Git Smart HTTP + GUI/API на одном порту
     let http_handle = tokio::spawn(async move {
         if let Err(e) = run_http_server(http_config).await {
             error!("HTTP server error: {e:#}");
@@ -54,12 +45,7 @@ async fn main() -> anyhow::Result<()> {
             error!("SSH server error: {e:#}");
         }
     });
-    let gui_config = config.clone();
-    let gui_handle = tokio::spawn(async move {
-        if let Err(e) = web::gui::run_gui_server(gui_config).await {
-            error!("GUI server error: {e:#}");
-        }
-    });
+
     // Ждём, пока упадёт/остановится любой из серверов
     tokio::select! {
         _ = http_handle => {
@@ -68,25 +54,26 @@ async fn main() -> anyhow::Result<()> {
         _ = ssh_handle => {
             error!("SSH server stopped");
         }
-        _ = gui_handle => { error!("GUI server stopped"); }
     }
 
     Ok(())
 }
 
-async fn run_http_server(config: crate::config::Config) -> anyhow::Result<()> {
+async fn run_http_server(config: Config) -> anyhow::Result<()> {
+    let gui_app = web::gui::build_router(&config).await?;
     let app = Router::new()
         .route("/{*path}", any(handler))
-        .layer(DefaultBodyLimit::max(1024 * 1024 * 1024)); // 1 GiB
+        .layer(DefaultBodyLimit::max(1024 * 1024 * 1024)) // 1 GiB
+        .merge(gui_app);
 
-    let addr = format!("{}:{}", config.host, config.port);
+    let addr = format!("{}:{}", config.http.host, config.http.port);
     let listener = TcpListener::bind(&addr).await?;
 
     info!(
-        repos_base = %config.repos_base.display(),
+        repos_base = %config.general.repos_base.display(),
         addr = addr,
-        users_dir = %config.users_dir.display(),
-        "🌐 Git server listening",
+        mongodb_db = %config.mongodb.db,
+        "🌐 HTTP (Git + GUI) server listening",
     );
 
     serve(
@@ -96,18 +83,4 @@ async fn run_http_server(config: crate::config::Config) -> anyhow::Result<()> {
     .await?;
 
     Ok(())
-}
-
-fn get_users_dir() -> PathBuf {
-    USERS_DIR.get().unwrap().clone()
-}
-
-fn get_repos_base() -> PathBuf {
-    REPOS_BASE.get().unwrap().clone()
-}
-
-fn log_headers(headers: &HeaderMap) {
-    for (name, value) in headers {
-        debug!("   {}: {:?}", name, value);
-    }
 }

@@ -6,19 +6,76 @@ pub struct LoginTemplate {
     pub error: Option<String>,
 }
 
+#[derive(Template)]
+#[template(path = "gui/register.html")]
+pub struct RegisterTemplate {
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "gui/error.html")]
+pub struct ErrorTemplate {
+    pub title: String,
+    pub message: String,
+}
+
 #[derive(Clone)]
 pub struct RepoEntry {
     pub path: String,
     pub http_url: String,
     pub ssh_url: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub languages: Vec<String>,
+    pub languages_csv: String,
+    pub updated_label: String,
+    pub updated_ts: i64,
 }
 
 #[derive(Template)]
 #[template(path = "gui/dashboard.html")]
 pub struct DashboardTemplate {
     pub user: Option<String>,
-    pub own_repos: Vec<RepoEntry>,
-    pub other_repos: Vec<RepoEntry>,
+    pub avatar_initial: String,
+    pub repos: Vec<RepoEntry>,
+    pub languages: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "gui/settings.html")]
+pub struct SettingsTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub default_branch: Option<String>,
+    pub collaborators: Vec<String>,
+    pub http_url: String,
+    pub ssh_url: String,
+    pub message: Option<String>,
+}
+
+/// Человекочитаемая подпись «обновлён ...» для списка репозиториев.
+#[must_use]
+pub fn format_updated_label(updated_ts: i64, now_ts: i64) -> String {
+    let diff = now_ts.saturating_sub(updated_ts).max(0);
+    if diff < 60 {
+        "обновлён только что".to_string()
+    } else if diff < 3_600 {
+        format!("обновлён {} мин назад", diff / 60)
+    } else if diff < 86_400 {
+        format!("обновлён {} ч назад", diff / 3_600)
+    } else if diff < 172_800 {
+        "обновлён вчера".to_string()
+    } else if diff < 2_592_000 {
+        format!("обновлён {} дн. назад", diff / 86_400)
+    } else if diff < 31_536_000 {
+        format!("обновлён {} мес. назад", diff / 2_592_000)
+    } else {
+        format!("обновлён {} г. назад", diff / 31_536_000)
+    }
 }
 
 /// Небольшой хелпер, чтобы не тащить `askama::Error`  в хендлеры axum
@@ -29,3 +86,139 @@ pub trait RenderOr500: Template {
     }
 }
 impl<T: Template> RenderOr500 for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str) -> RepoEntry {
+        RepoEntry {
+            path: path.to_string(),
+            http_url: path.to_string(),
+            ssh_url: path.to_string(),
+            is_private: false,
+            is_owner: true,
+            languages: vec![path.to_string()],
+            languages_csv: path.to_string(),
+            updated_label: path.to_string(),
+            updated_ts: 0,
+        }
+    }
+
+    #[test]
+    fn formats_updated_label() {
+        let now = 1_800_000_000;
+        assert_eq!(format_updated_label(now, now), "обновлён только что");
+        assert_eq!(
+            format_updated_label(now - 120, now),
+            "обновлён 2 мин назад"
+        );
+        assert_eq!(
+            format_updated_label(now - 7_200, now),
+            "обновлён 2 ч назад"
+        );
+        assert_eq!(
+            format_updated_label(now - 90_000, now),
+            "обновлён вчера"
+        );
+        assert_eq!(
+            format_updated_label(now - 259_200, now),
+            "обновлён 3 дн. назад"
+        );
+        assert_eq!(
+            format_updated_label(now - 5_184_000, now),
+            "обновлён 2 мес. назад"
+        );
+        assert_eq!(
+            format_updated_label(now - 63_072_000, now),
+            "обновлён 2 г. назад"
+        );
+    }
+
+    #[test]
+    fn templates_escape_reflected_and_stored_values() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+
+        let login = LoginTemplate {
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(login.contains(escaped));
+        assert!(!login.contains(payload));
+
+        let register = RegisterTemplate {
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(register.contains(escaped));
+        assert!(!register.contains(payload));
+
+        let error = ErrorTemplate {
+            title: payload.to_string(),
+            message: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(error.contains(escaped));
+        assert!(!error.contains(payload));
+
+        let dashboard = DashboardTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            repos: vec![entry(payload)],
+            languages: vec![payload.to_string()],
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(dashboard.contains(escaped));
+        assert!(!dashboard.contains(payload));
+
+        let settings = SettingsTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            default_branch: Some(payload.to_string()),
+            collaborators: vec![payload.to_string()],
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+            message: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(settings.contains(escaped));
+        assert!(!settings.contains(payload));
+    }
+
+    #[test]
+    fn templates_escape_attribute_breakout_quotes() {
+        let payload = r#"" autofocus onfocus="alert(1)"#;
+        let escaped = "&#34; autofocus onfocus=&#34;alert(1)";
+        let dashboard = DashboardTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: "A".to_string(),
+            repos: vec![entry(payload)],
+            languages: vec![payload.to_string()],
+            error: None,
+        }
+        .render_or_500();
+        assert!(dashboard.contains(escaped));
+        assert!(!dashboard.contains(payload));
+
+        let settings = SettingsTemplate {
+            user: "alice".to_string(),
+            avatar_initial: "A".to_string(),
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            default_branch: None,
+            collaborators: Vec::new(),
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+            message: None,
+        }
+        .render_or_500();
+        assert!(settings.contains(escaped));
+        assert!(!settings.contains(payload));
+    }
+}

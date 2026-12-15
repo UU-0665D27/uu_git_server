@@ -1,29 +1,22 @@
-use crate::{get_repos_base, git::ensure_bare_repo::ensure_bare_repo};
+use crate::validate::parse_repo_path;
 use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use gix_packetline::blocking_io::{Writer, encode};
-use std::{collections::HashMap, io::Write};
+use std::{io::Write, path::Path};
 use tracing::{debug, warn};
 
-pub fn handshake(params: &HashMap<String, String>, path: &str) -> Option<Response> {
-    let service_str = params.get("service").map(String::as_str)?;
-
+pub fn handshake(repos_base: &Path, service_str: &str, repo_path: &str) -> Option<Response> {
     if service_str != "git-receive-pack" && service_str != "git-upload-pack" {
         return None;
     }
 
-    let repo_path = path.strip_suffix("/info/refs")?;
-    let full_repo_path = get_repos_base().join(repo_path);
+    let (owner, repo_name) = parse_repo_path(repo_path)?;
+    let full_repo_path = repos_base.join(owner).join(repo_name);
 
-    if service_str == "git-receive-pack" {
-        ensure_bare_repo(&full_repo_path);
-    } else if !full_repo_path.is_dir() {
-        warn!(
-            "upload-pack handshake requested for nonexistent repo: {}",
-            repo_path
-        );
+    if !full_repo_path.is_dir() {
+        warn!("{service_str} handshake requested for nonexistent repo: {repo_path}");
         return Some(
             (
                 StatusCode::NOT_FOUND,
@@ -121,4 +114,30 @@ fn build_advertisement_body(repo: &gix::Repository, service_str: &str) -> Option
     // ИСПРАВЛЕНИЕ 3: инлайним переменные в debug! макросе
     debug!("Included HEAD + {refs_len} refs in advertisement");
     Some(writer.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_returns_none_for_unknown_service() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(handshake(dir.path(), "git-unknown", "alice/repo").is_none());
+        assert!(handshake(dir.path(), "", "alice/repo").is_none());
+    }
+
+    #[test]
+    fn handshake_returns_404_for_missing_repo_and_bad_path() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["alice/missing", "../escape", "alice/missing/extra", ""] {
+            let response = handshake(dir.path(), "git-upload-pack", path);
+            if path == "alice/missing" {
+                let response = response.expect("must return 404 for missing repo");
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            } else if let Some(response) = response {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+    }
 }

@@ -1,63 +1,145 @@
 {% extends "gui/base.html" %}
 
 {% block content %}
-<nav>
-  <span>uu-git-server</span>
-  <span>
-    {% if let Some(u) = user %}
-      {{ u }}
-      <form method="post" action="/logout" style="display:inline">
-        <button type="submit">Выйти</button>
-      </form>
-    {% else %}
-      <a href="/login">Войти</a>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <span class="top-user">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </span>
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="profile-tabs">
+  <div class="profile-tabs-inner">
+    <a class="tab active" href="/">Репозитории <span class="counter">{{ repos.len() }}</span></a>
+  </div>
+</div>
+
+<main class="profile-layout">
+  <aside class="profile-sidebar">
+    <div class="avatar">{{ avatar_initial }}</div>
+    <h1 class="profile-name">
+      {% if let Some(u) = user %}{{ u }}{% else %}Гость{% endif %}
+    </h1>
+    <p class="profile-bio">
+      {% if let Some(_) = user %}
+        Ваши репозитории и репозитории, к которым у вас есть доступ.
+      {% else %}
+        Публичные репозитории сервера.
+      {% endif %}
+    </p>
+    <div class="profile-count">Доступно репозиториев: {{ repos.len() }}</div>
+  </aside>
+
+  <section class="repo-area">
+    {% if let Some(err) = error %}
+      <div class="flash flash-error">{{ err }}</div>
     {% endif %}
-  </span>
-</nav>
 
-{% if let Some(_) = user %}
-<h2>Мои репозитории</h2>
-{% if own_repos.is_empty() %}
-  <p>У вас пока нет репозиториев.</p>
-{% else %}
-  <ul class="repo-list">
-    {% for r in own_repos %}
-    <li>
-      <div class="repo-path">{{ r.path }} <span class="badge">RW</span></div>
-      <div class="clone-row">
-        <input type="text" readonly value="git clone {{ r.http_url }}">
-        <button type="button" onclick="copyClone(this)">Копировать</button>
-      </div>
-      <div class="clone-row">
-        <input type="text" readonly value="git clone {{ r.ssh_url }}">
-        <button type="button" onclick="copyClone(this)">Копировать</button>
-      </div>
-    </li>
-    {% endfor %}
-  </ul>
-{% endif %}
-{% endif %}
+    <div class="repo-toolbar">
+      <input id="repo-search" class="search-input" type="search" placeholder="Найти репозиторий..." aria-label="Найти репозиторий">
 
-<h2>
-{% if let Some(_) = user %}Доступные репозитории (только чтение){% else %}Публичные репозитории{% endif %}
-</h2>
-{% if other_repos.is_empty() %}
-  <p>Репозиториев нет.</p>
-{% else %}
-  <ul class="repo-list">
-    {% for r in other_repos %}
-    <li>
-      <div class="repo-path">{{ r.path }} <span class="badge">RO</span></div>
-      <div class="clone-row">
-        <input type="text" readonly value="git clone {{ r.http_url }}">
-        <button type="button" onclick="copyClone(this)">Копировать</button>
+      <select id="filter-type" class="select" aria-label="Тип репозитория">
+        <option value="all">Тип: все</option>
+        <option value="public">Публичные</option>
+        <option value="private">Скрытые</option>
+      </select>
+
+      {% if !languages.is_empty() %}
+      <select id="filter-language" class="select" aria-label="Язык">
+        <option value="all">Язык: все</option>
+        {% for lang in languages %}
+        <option value="{{ lang }}">{{ lang }}</option>
+        {% endfor %}
+      </select>
+      {% endif %}
+
+      <select id="sort-repos" class="select" aria-label="Сортировка">
+        <option value="updated">Сортировка: обновление</option>
+        <option value="name">Сортировка: имя</option>
+      </select>
+
+      {% if let Some(_) = user %}
+      <details class="new-repo-menu">
+        <summary class="btn btn-primary">Новый</summary>
+        <div class="new-repo-panel">
+          <form method="post" action="/repos">
+            <label for="new-repo-name">Имя репозитория</label>
+            <input id="new-repo-name" type="text" name="name" required maxlength="100" placeholder="my-repo" autocomplete="off">
+            <button type="submit" class="btn btn-primary btn-block">Создать репозиторий</button>
+          </form>
+        </div>
+      </details>
+      {% endif %}
+    </div>
+
+    {% if repos.is_empty() %}
+      <div class="empty-state">
+        {% if user.is_some() %}
+          У вас пока нет доступных репозиториев. Нажмите «Новый», чтобы создать первый.
+        {% else %}
+          Публичных репозиториев пока нет.
+        {% endif %}
       </div>
-      <div class="clone-row">
-        <input type="text" readonly value="git clone {{ r.ssh_url }}">
-        <button type="button" onclick="copyClone(this)">Копировать</button>
+    {% else %}
+      <div id="repo-list" class="repo-list">
+        {% for r in repos %}
+        <article class="repo-row"
+                 data-name="{{ r.path }}"
+                 data-visibility="{% if r.is_private %}private{% else %}public{% endif %}"
+                 data-languages="{{ r.languages_csv }}"
+                 data-updated="{{ r.updated_ts }}">
+          <div class="repo-main">
+            <div class="repo-title">
+              <a class="repo-name" href="/repo/{{ r.path }}/settings">{{ r.path }}</a>
+              <span class="badge">{% if r.is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+              {% if r.is_owner %}
+                <span class="badge badge-muted">владелец</span>
+              {% else %}
+                <span class="badge badge-muted">только чтение</span>
+              {% endif %}
+            </div>
+            <div class="repo-meta">
+              {% for lang in r.languages %}
+                <span class="lang"><span class="lang-dot" data-lang="{{ lang }}"></span>{{ lang }}</span>
+              {% endfor %}
+              <span>{{ r.updated_label }}</span>
+            </div>
+          </div>
+          <div class="repo-actions">
+            <details class="code-menu">
+              <summary class="btn btn-sm">Клонировать</summary>
+              <div class="code-panel">
+                <div class="clone-label">HTTP</div>
+                <div class="clone-row">
+                  <input type="text" readonly value="git clone {{ r.http_url }}" aria-label="HTTP clone URL">
+                  <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+                </div>
+                <div class="clone-label">SSH</div>
+                <div class="clone-row">
+                  <input type="text" readonly value="git clone {{ r.ssh_url }}" aria-label="SSH clone URL">
+                  <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </article>
+        {% endfor %}
       </div>
-    </li>
-    {% endfor %}
-  </ul>
-{% endif %}
+      <div id="repo-empty-filtered" class="empty-state" hidden>Репозитории по заданным фильтрам не найдены.</div>
+    {% endif %}
+  </section>
+</main>
 {% endblock %}

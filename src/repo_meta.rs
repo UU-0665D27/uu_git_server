@@ -1,5 +1,7 @@
+use mongodb::{Database, bson::doc};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use tracing::{info, warn};
 
 /// Видимость репозитория
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +12,7 @@ pub enum Visibility {
 }
 
 impl Visibility {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Public => "public",
@@ -17,7 +20,8 @@ impl Visibility {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "public" => Some(Self::Public),
             "private" => Some(Self::Private),
@@ -26,7 +30,7 @@ impl Visibility {
     }
 }
 
-/// Метаданные репозитория (хранятся в `.repo-config` в корне репозитория)
+/// Метаданные репозитория
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryMetadata {
     pub visibility: Visibility,
@@ -43,118 +47,300 @@ impl Default for RepositoryMetadata {
     }
 }
 
-/// Менеджер метаданных репозиториев (файловое хранилище)
+/// Менеджер метаданных репозиториев (хранилище в MongoDB).
 pub struct RepositoryMetadataManager {
-    repos_base: PathBuf,
+    db: Database,
 }
 
 impl RepositoryMetadataManager {
-    pub const fn new(repos_base: PathBuf) -> Self {
-        Self { repos_base }
+    #[must_use]
+    pub const fn new(db: Database) -> Self {
+        Self { db }
     }
 
-    /// Путь к файлу конфигурации репозитория
-    fn config_path(&self, owner: &str, repo: &str) -> PathBuf {
-        self.repos_base.join(owner).join(repo).join(".repo-config")
+    fn document_id(owner: &str, repo: &str) -> String {
+        format!("{owner}/{repo}")
     }
 
-    /// Загрузить метаданные репозитория
-    fn load_metadata(config_path: &Path) -> anyhow::Result<RepositoryMetadata> {
-        if config_path.exists() {
-            let content = std::fs::read_to_string(config_path)?;
-            let meta: RepositoryMetadata = toml::from_str(&content)?;
-            Ok(meta)
-        } else {
-            Ok(RepositoryMetadata::default())
+    /// Проверяет доступ к репозиторию по уже загруженным метаданным.
+    #[must_use]
+    pub fn metadata_allows(
+        metadata: &RepositoryMetadata,
+        owner: &str,
+        user: Option<&str>,
+    ) -> bool {
+        if metadata.visibility == Visibility::Public {
+            return true;
         }
+
+        let Some(username) = user else {
+            return false;
+        };
+
+        username == owner || metadata.collaborators.iter().any(|c| c == username)
     }
 
-    /// Сохранить метаданные репозитория
-    fn save_metadata(config_path: &Path, metadata: &RepositoryMetadata) -> anyhow::Result<()> {
-        let content = toml::to_string_pretty(metadata)?;
-        std::fs::write(config_path, content)?;
-        Ok(())
+    /// Загрузить метаданные репозитория.
+    pub async fn get_metadata(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<RepositoryMetadata> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        let document = collection
+            .find_one(doc! { "_id": Self::document_id(owner, repo) })
+            .await?;
+
+        let Some(document) = document else {
+            return Ok(RepositoryMetadata::default());
+        };
+
+        let visibility = document
+            .get_str("visibility")
+            .ok()
+            .and_then(Visibility::parse)
+            .unwrap_or(Visibility::Public);
+        let collaborators = document.get_array("collaborators").map_or_else(
+            |_| Vec::new(),
+            |items| {
+                items
+                    .iter()
+                    .filter_map(|value| value.as_str().map(ToOwned::to_owned))
+                    .collect()
+            },
+        );
+
+        Ok(RepositoryMetadata {
+            visibility,
+            collaborators,
+        })
     }
 
-    /// Получить метаданные репозитория
-    pub fn get_metadata(&self, owner: &str, repo: &str) -> anyhow::Result<RepositoryMetadata> {
-        let config_path = self.config_path(owner, repo);
-        Self::load_metadata(&config_path)
-    }
-
-    /// Установить видимость репозитория
-    pub fn set_visibility(
+    /// Установить видимость репозитория.
+    pub async fn set_visibility(
         &self,
         owner: &str,
         repo: &str,
         visibility: Visibility,
     ) -> anyhow::Result<()> {
-        let config_path = self.config_path(owner, repo);
-        let mut metadata = Self::load_metadata(&config_path)?;
-        metadata.visibility = visibility;
-        Self::save_metadata(&config_path, &metadata)?;
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! {
+                    "$set": { "visibility": visibility.as_str() },
+                    "$setOnInsert": { "owner": owner, "repo": repo, "collaborators": [] }
+                },
+            )
+            .upsert(true)
+            .await?;
         Ok(())
     }
 
-    /// Проверить, имеет ли пользователь доступ к репозиторию (чтение)
-    pub fn can_access(&self, owner: &str, repo: &str, user: Option<&str>) -> anyhow::Result<bool> {
-        let metadata = self.get_metadata(owner, repo)?;
-
-        // Если репозиторий публичный, все могут читать
-        if metadata.visibility == Visibility::Public {
-            return Ok(true);
-        }
-
-        // Если приватный, только владелец и коллаборанты могут читать
-        if let Some(username) = user {
-            // Владелец всегда имеет доступ
-            if username == owner {
-                return Ok(true);
-            }
-
-            // Проверяем, является ли пользователь коллаборантом
-            return Ok(metadata.collaborators.iter().any(|c| c == username));
-        }
-
-        // Анонимный пользователь не имеет доступа к приватным репозиториям
-        Ok(false)
+    /// Проверить, имеет ли пользователь доступ к репозиторию (чтение).
+    pub async fn can_access(
+        &self,
+        owner: &str,
+        repo: &str,
+        user: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let metadata = self.get_metadata(owner, repo).await?;
+        Ok(Self::metadata_allows(&metadata, owner, user))
     }
 
-    /// Добавить коллаборатора
-    pub fn add_collaborator(
+    /// Добавить коллаборатора.
+    pub async fn add_collaborator(
         &self,
         owner: &str,
         repo: &str,
         collaborator: &str,
     ) -> anyhow::Result<()> {
-        let config_path = self.config_path(owner, repo);
-        let mut metadata = Self::load_metadata(&config_path)?;
-
-        if !metadata.collaborators.contains(&collaborator.to_string()) {
-            metadata.collaborators.push(collaborator.to_string());
-        }
-
-        Self::save_metadata(&config_path, &metadata)?;
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! {
+                    "$setOnInsert": {
+                        "owner": owner,
+                        "repo": repo,
+                        "visibility": Visibility::Public.as_str()
+                    },
+                    "$addToSet": { "collaborators": collaborator }
+                },
+            )
+            .upsert(true)
+            .await?;
         Ok(())
     }
 
-    /// Удалить коллаборатора
-    pub fn remove_collaborator(
+    /// Удалить коллаборатора.
+    pub async fn remove_collaborator(
         &self,
         owner: &str,
         repo: &str,
         collaborator: &str,
     ) -> anyhow::Result<()> {
-        let config_path = self.config_path(owner, repo);
-        let mut metadata = Self::load_metadata(&config_path)?;
-        metadata.collaborators.retain(|c| c != collaborator);
-        Self::save_metadata(&config_path, &metadata)?;
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! { "$pull": { "collaborators": collaborator } },
+            )
+            .await?;
         Ok(())
     }
 
-    /// Получить список коллаборторов
-    pub fn get_collaborators(&self, owner: &str, repo: &str) -> anyhow::Result<Vec<String>> {
-        let metadata = self.get_metadata(owner, repo)?;
+    /// Получить список коллабораторов.
+    #[allow(dead_code)]
+    pub async fn get_collaborators(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let metadata = self.get_metadata(owner, repo).await?;
         Ok(metadata.collaborators)
+    }
+
+    /// Однократно импортирует `.repo-config` из существующих репозиториев в MongoDB.
+    /// Существующие документы в MongoDB не перезаписываются.
+    pub async fn migrate_from_files(repos_base: &Path) -> anyhow::Result<()> {
+        if !repos_base.is_dir() {
+            return Ok(());
+        }
+
+        let db = crate::db::get();
+        let collection = crate::db::repo_metadata_collection(&db);
+        let mut migrated = 0_u64;
+
+        let Ok(owners) = std::fs::read_dir(repos_base) else {
+            return Ok(());
+        };
+
+        for owner_entry in owners.flatten() {
+            let owner_path = owner_entry.path();
+            if !owner_path.is_dir() {
+                continue;
+            }
+            let owner = owner_entry.file_name().to_string_lossy().to_string();
+
+            let Ok(repos) = std::fs::read_dir(&owner_path) else {
+                continue;
+            };
+            for repo_entry in repos.flatten() {
+                let repo_path = repo_entry.path();
+                if !repo_path.is_dir() {
+                    continue;
+                }
+                let config_path = repo_path.join(".repo-config");
+                let Ok(content) = std::fs::read_to_string(&config_path) else {
+                    continue;
+                };
+                let metadata: RepositoryMetadata = match toml::from_str(&content) {
+                    Ok(metadata) => metadata,
+                    Err(e) => {
+                        warn!("Failed to parse {}: {e}", config_path.display());
+                        continue;
+                    }
+                };
+                let repo = repo_entry.file_name().to_string_lossy().to_string();
+                let id = Self::document_id(&owner, &repo);
+                let result = collection
+                    .update_one(
+                        doc! { "_id": &id },
+                        doc! {
+                            "$setOnInsert": {
+                                "owner": &owner,
+                                "repo": &repo,
+                                "visibility": metadata.visibility.as_str(),
+                                "collaborators": &metadata.collaborators
+                            }
+                        },
+                    )
+                    .upsert(true)
+                    .await?;
+
+                if result.upserted_id.is_some() {
+                    migrated += 1;
+                }
+            }
+        }
+
+        if migrated > 0 {
+            info!(
+                "Migrated {migrated} repository metadata record(s) from {} to MongoDB",
+                repos_base.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(visibility: Visibility, collaborators: &[&str]) -> RepositoryMetadata {
+        RepositoryMetadata {
+            visibility,
+            collaborators: collaborators.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn visibility_roundtrip_and_unknown() {
+        assert_eq!(Visibility::parse("public"), Some(Visibility::Public));
+        assert_eq!(Visibility::parse("private"), Some(Visibility::Private));
+        assert_eq!(Visibility::parse("secret"), None);
+        assert_eq!(Visibility::Public.as_str(), "public");
+        assert_eq!(Visibility::Private.as_str(), "private");
+    }
+
+    #[test]
+    fn public_allows_anyone() {
+        let meta = metadata(Visibility::Public, &[]);
+        assert!(RepositoryMetadataManager::metadata_allows(
+            &meta, "alice", None
+        ));
+        assert!(RepositoryMetadataManager::metadata_allows(
+            &meta,
+            "alice",
+            Some("bob")
+        ));
+        assert!(RepositoryMetadataManager::metadata_allows(
+            &meta,
+            "alice",
+            Some("alice")
+        ));
+    }
+
+    #[test]
+    fn private_allows_owner_and_collaborators_only() {
+        let meta = metadata(Visibility::Private, &["bob"]);
+        assert!(RepositoryMetadataManager::metadata_allows(
+            &meta,
+            "alice",
+            Some("alice")
+        ));
+        assert!(RepositoryMetadataManager::metadata_allows(
+            &meta,
+            "alice",
+            Some("bob")
+        ));
+        assert!(!RepositoryMetadataManager::metadata_allows(
+            &meta,
+            "alice",
+            Some("eve")
+        ));
+        assert!(!RepositoryMetadataManager::metadata_allows(
+            &meta, "alice", None
+        ));
+    }
+
+    #[test]
+    fn document_id_is_owner_slash_repo() {
+        assert_eq!(
+            RepositoryMetadataManager::document_id("alice", "repo"),
+            "alice/repo"
+        );
     }
 }

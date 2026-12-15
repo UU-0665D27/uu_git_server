@@ -1,0 +1,128 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      <span class="top-user">
+        <span class="mini-avatar">{{ avatar_initial }}</span>
+        {{ user }}
+      </span>
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sm">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="settings-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}/settings">{{ repo }}</a>
+    <span>/</span>
+    <span>Настройки</span>
+  </div>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+
+  <div class="settings-layout">
+    <aside class="settings-nav">
+      <a class="settings-nav-item active" href="#general">General</a>
+      <div class="settings-nav-group">Доступ</div>
+      <a class="settings-nav-item" href="#visibility">Видимость</a>
+      <a class="settings-nav-item" href="#collaborators">Коллабораторы <span class="todo-tag">TODO</span></a>
+      <div class="settings-nav-group">Репозиторий</div>
+      <a class="settings-nav-item" href="#rename">Переименование <span class="todo-tag">TODO</span></a>
+      <a class="settings-nav-item" href="#danger">Удаление <span class="todo-tag">TODO</span></a>
+    </aside>
+
+    <main class="settings-main">
+      <h1>General</h1>
+
+      <section id="general" class="settings-section">
+        <h2>Репозиторий</h2>
+        <div class="settings-row">
+          <div>
+            <div class="settings-label">Путь</div>
+            <div class="settings-hint">{{ owner }}/{{ repo }}</div>
+          </div>
+          <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-label">Ветка по умолчанию</div>
+            <div class="settings-hint">
+              {% if let Some(branch) = default_branch %}{{ branch }}{% else %}—{% endif %}
+            </div>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-label">Клонировать</div>
+            <div class="clone-label">HTTP</div>
+            <div class="clone-row" style="margin-bottom:8px">
+              <input type="text" readonly value="git clone {{ http_url }}" aria-label="HTTP clone URL">
+              <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+            </div>
+            <div class="clone-label">SSH</div>
+            <div class="clone-row">
+              <input type="text" readonly value="git clone {{ ssh_url }}" aria-label="SSH clone URL">
+              <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="visibility" class="settings-box">
+        <h2>Видимость репозитория</h2>
+        <p class="settings-hint">
+          {% if is_private %}
+            Сейчас репозиторий скрыт: доступен только владельцу и коллабораторам.
+          {% else %}
+            Сейчас репозиторий публичный: доступен на чтение всем.
+          {% endif %}
+        </p>
+        <div class="settings-actions">
+          <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/visibility">
+            <button type="submit" name="visibility" value="public" class="btn" {% if !is_private %}disabled{% endif %}>Сделать публичным</button>
+          </form>
+          <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/visibility">
+            <button type="submit" name="visibility" value="private" class="btn" {% if is_private %}disabled{% endif %}>Сделать скрытым</button>
+          </form>
+        </div>
+      </section>
+
+      {# TODO: полноценное управление коллабораторами через HTML-формы (сейчас только API). #}
+      <section id="collaborators" class="settings-section">
+        <h2>Коллабораторы</h2>
+        {% if collaborators.is_empty() %}
+          <p class="settings-hint">Коллабораторов пока нет.</p>
+        {% else %}
+          <ul class="collaborator-list">
+            {% for name in collaborators %}
+            <li>{{ name }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        <p class="todo-note">TODO: добавление и удаление коллабораторов со страницы настроек (пока доступно через REST API).</p>
+      </section>
+
+      {# TODO: переименование репозитория (перемещение bare-каталога и обновление метаданных). #}
+      <section id="rename" class="settings-section">
+        <h2>Переименование</h2>
+        <p class="todo-note">TODO: переименование репозитория.</p>
+      </section>
+
+      {# TODO: удаление репозитория с подтверждением и удалением метаданных. #}
+      <section id="danger" class="settings-section">
+        <h2>Danger Zone</h2>
+        <p class="todo-note">TODO: удаление репозитория.</p>
+      </section>
+    </main>
+  </div>
+</div>
+{% endblock %}

@@ -2,7 +2,8 @@ use crate::{
     auth::User,
     config::Config,
     get_repos_base,
-    git::{ensure_bare_repo::ensure_bare_repo, pkt_line_err},
+    git::pkt_line_err,
+    repo_meta::RepositoryMetadataManager,
     sec::seccomp::setup_seccomp,
 };
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use russh::{
     keys::{
         PrivateKey,
         key::safe_rng,
-        ssh_key::{LineEnding, PublicKey},
+        ssh_key::LineEnding,
     },
     server::{self, Auth, Msg, Server as _, Session},
 };
@@ -45,7 +46,12 @@ fn load_or_generate_host_key() -> anyhow::Result<PrivateKey> {
     }
 }
 
-fn parse_git_command(cmd: &str) -> Option<(&'static str, String)> {
+/// Разбирает команду SSH `exec_request` вида
+/// `git-upload-pack '/owner/repo.git'`.
+///
+/// Чистая функция: проверяет сервис и ровно два безопасных сегмента пути.
+#[must_use]
+pub fn parse_git_command(cmd: &str) -> Option<(&'static str, String)> {
     let cmd = cmd.trim();
     let (service, rest) = if let Some(r) = cmd.strip_prefix("git-upload-pack") {
         ("upload-pack", r)
@@ -59,11 +65,8 @@ fn parse_git_command(cmd: &str) -> Option<(&'static str, String)> {
         .trim_matches(|c| c == '\'' || c == '"')
         .trim_start_matches('/');
 
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.len() != 2 || segs.iter().any(|s| *s == ".." || s.contains('\0')) {
-        return None;
-    }
-    Some((service, format!("{}/{}", segs[0], segs[1])))
+    let (owner, repo) = crate::validate::parse_repo_path(path)?;
+    Some((service, format!("{owner}/{repo}")))
 }
 
 pub async fn run_ssh_server(config_git: Config) -> anyhow::Result<()> {
@@ -78,40 +81,31 @@ pub async fn run_ssh_server(config_git: Config) -> anyhow::Result<()> {
     });
 
     let mut sh = Server {
-        id: 0,
-        config: config_git,
         last_client_addr: None,
     };
-    let socket = TcpListener::bind(("::", 2222)).await?;
+    let socket = TcpListener::bind((config_git.ssh.host.as_str(), config_git.ssh.port)).await?;
     info!("SSH Git server listening on {:?}", socket);
     sh.run_on_socket(config, &socket).await?;
     Ok(())
 }
 
 struct Server {
-    id: usize,
-    config: Config,
-    last_client_addr: Option<std::net::SocketAddr>, // новое поле
+    last_client_addr: Option<std::net::SocketAddr>,
 }
 
 struct Handler {
-    id: usize,
     user: Option<String>,
     git_stdin: Option<Arc<Mutex<Option<ChildStdin>>>>,
-    config: Config,
 }
 
 impl server::Server for Server {
     type Handler = Handler;
 
     fn new_client(&mut self, addr: Option<std::net::SocketAddr>) -> Self::Handler {
-        self.id += 1;
-        self.last_client_addr = addr; // сохраняем адрес
+        self.last_client_addr = addr;
         Handler {
-            id: self.id,
             user: None,
             git_stdin: None,
-            config: self.config.clone(),
         }
     }
 
@@ -130,7 +124,7 @@ impl server::Handler for Handler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         info!("auth_publickey user={}", user);
         self.user = Some(user.to_string());
@@ -138,8 +132,15 @@ impl server::Handler for Handler {
         if user == "public" {
             return Ok(Auth::Accept);
         }
-        match User::load(user, &self.config.users_dir) {
-            Some(u) if u.verify_public_key(public_key) => {
+        let loaded_user = match User::load(&crate::db::get(), user).await {
+            Ok(user) => user,
+            Err(e) => {
+                warn!("Failed to load SSH user={}: {e}", user);
+                None
+            }
+        };
+        match loaded_user {
+            Some(u) if u.verify_public_key(public_key.public_key) => {
                 info!("SSH auth ok for user={}", user);
                 Ok(Auth::Accept)
             }
@@ -191,6 +192,30 @@ impl server::Handler for Handler {
 
         let user = self.user.clone().unwrap_or_else(|| "anonymous".into());
         let owner = repo.split('/').next().unwrap_or("");
+        let repo_name = repo.split_once('/').map_or("", |(_, name)| name);
+        let full_path: PathBuf = get_repos_base().join(&repo);
+
+        let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+        let can_read = metadata_mgr
+            .can_access(owner, repo_name, Some(&user))
+            .await
+            .unwrap_or_else(|e| {
+                warn!("SSH access check failed for {repo}: {e}");
+                false
+            });
+        if !can_read || !full_path.is_dir() {
+            warn!(
+                "SSH repository not found or no access: user={} service={} repo={}",
+                user, service, repo
+            );
+            let handle = session.handle();
+            session.channel_success(channel)?;
+            let _ = session.data(channel, pkt_line_err("Repository not found"));
+            let _ = handle.exit_status_request(channel, 1).await;
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
+            return Ok(());
+        }
 
         // push только owner
         if service == "receive-pack" && user != owner {
@@ -201,22 +226,6 @@ impl server::Handler for Handler {
                 channel,
                 pkt_line_err("Push access denied: not the repository owner"),
             );
-            let _ = handle.exit_status_request(channel, 1).await;
-            let _ = session.eof(channel);
-            let _ = session.close(channel);
-            return Ok(());
-        }
-
-        let full_path: PathBuf = get_repos_base().join(&repo);
-
-        if service == "receive-pack" {
-            // push может создать репозиторий, если его ещё нет
-            ensure_bare_repo(&full_path);
-        } else if !full_path.is_dir() {
-            warn!("upload-pack requested for nonexistent repo: {}", repo);
-            let handle = session.handle();
-            session.channel_success(channel)?;
-            let _ = session.data(channel, pkt_line_err("Repository not found"));
             let _ = handle.exit_status_request(channel, 1).await;
             let _ = session.eof(channel);
             let _ = session.close(channel);
@@ -499,3 +508,43 @@ pub const SYSCALLS: &[&str] = &[
     "restart_syscall",
     "dup",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_upload_and_receive_pack() {
+        assert_eq!(
+            parse_git_command("git-upload-pack '/alice/repo.git'"),
+            Some(("upload-pack", "alice/repo.git".to_string()))
+        );
+        assert_eq!(
+            parse_git_command("git-receive-pack \"alice/repo.git\""),
+            Some(("receive-pack", "alice/repo.git".to_string()))
+        );
+        assert_eq!(
+            parse_git_command("  git-upload-pack alice/repo  "),
+            Some(("upload-pack", "alice/repo".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_services_and_bad_paths() {
+        for cmd in [
+            "",
+            "git-upload-pack",
+            "git-upload-pack alice",
+            "git-upload-pack alice/repo/extra",
+            "git-upload-pack ../secret",
+            "git-upload-pack alice/..",
+            "git-upload-pack alice/repo\u{0}",
+            "git-upload-pack alice/repo with space",
+            "cat /etc/passwd",
+            "git-upload-pack' alice/repo",
+            "git-upload-pack; rm -rf /",
+        ] {
+            assert!(parse_git_command(cmd).is_none(), "{cmd:?}");
+        }
+    }
+}

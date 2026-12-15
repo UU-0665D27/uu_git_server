@@ -1,0 +1,23 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<div class="auth-wrap">
+  <a class="auth-logo" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+  <div class="auth-card">
+    <h1>Регистрация</h1>
+    {% if let Some(err) = error %}
+      <div class="flash flash-error">{{ err }}</div>
+    {% endif %}
+    <form class="auth-form" method="post" action="/register">
+      <label>Логин
+        <input type="text" name="username" autocomplete="username" required autofocus>
+      </label>
+      <label>Пароль
+        <input type="password" name="password" autocomplete="new-password" required>
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Зарегистрироваться</button>
+    </form>
+  </div>
+  <p class="auth-alt">Уже есть аккаунт? <a href="/login">Войти</a></p>
+</div>
+{% endblock %}

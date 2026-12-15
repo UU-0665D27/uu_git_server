@@ -1,0 +1,12 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<div class="auth-wrap">
+  <a class="auth-logo" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+  <div class="auth-card">
+    <h1>{{ title }}</h1>
+    <div class="flash flash-error">{{ message }}</div>
+    <a class="btn btn-block" href="/">На главную</a>
+  </div>
+</div>
+{% endblock %}

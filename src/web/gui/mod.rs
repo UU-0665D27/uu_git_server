@@ -5,34 +5,38 @@ pub mod templates;
 use crate::{
     auth::User,
     config::Config,
-    repo_meta::{RepositoryMetadataManager, Visibility},
+    git::create_bare_repo::create_bare_repo,
+    repo_meta::{RepositoryMetadata, RepositoryMetadataManager, Visibility},
+    validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
-        session_store::SqliteSessionStore,
-        templates::{RenderOr500, RepoEntry},
+        repos::{RepoInfo, scan_repos},
+        session_store::MongoSessionStore,
+        templates::{
+            DashboardTemplate, ErrorTemplate, LoginTemplate, RegisterTemplate, RenderOr500,
+            RepoEntry, SettingsTemplate, format_updated_label,
+        },
     },
 };
 use axum::{
     Form, Json, Router,
-    extract::{FromRequestParts, OptionalFromRequestParts, Path as AxumPath, State},
+    extract::{FromRequestParts, OptionalFromRequestParts, Path as AxumPath, Query, State},
     http::{StatusCode, request::Parts},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
-use repos::scan_repos;
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
-use templates::{DashboardTemplate, LoginTemplate};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tower_sessions::{Expiry, Session, SessionManagerLayer, cookie::time::Duration};
-
-use tracing::info;
+use tracing::warn;
 
 const SESSION_USER_KEY: &str = "user";
 
-pub async fn run_gui_server(config: Config) -> anyhow::Result<()> {
-    let db_url = format!("sqlite://{}?mode=rwc", config.sessions_db.display());
-    let pool = SqlitePool::connect(&db_url).await?;
-
-    let session_store = SqliteSessionStore::new(pool).await?;
+pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
+    let session_store = MongoSessionStore::new().await?;
 
     let session_layer = SessionManagerLayer::new(session_store)
         .with_secure(false) // выставить true, если GUI за TLS/HTTPS
@@ -41,7 +45,14 @@ pub async fn run_gui_server(config: Config) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/login", get(login_form).post(login_submit))
-        .route("/logout", axum::routing::post(logout))
+        .route("/register", get(register_form).post(register_submit))
+        .route("/logout", post(logout))
+        .route("/repos", post(create_repo))
+        .route("/repo/{owner}/{repo}/settings", get(repo_settings))
+        .route(
+            "/repo/{owner}/{repo}/settings/visibility",
+            post(update_repo_visibility_form),
+        )
         .route(
             "/api/repo/{owner}/{repo}/visibility",
             post(set_repo_visibility),
@@ -57,11 +68,7 @@ pub async fn run_gui_server(config: Config) -> anyhow::Result<()> {
         .layer(session_layer)
         .with_state(config.clone());
 
-    let addr = format!("{}:{}", config.host, config.gui_port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("🖥️  GUI listening on {}", addr);
-    axum::serve(listener, app.into_make_service()).await?;
-    Ok(())
+    Ok(app)
 }
 
 /// Extractor: требует активную сессию, иначе редиректит на /login
@@ -109,7 +116,6 @@ where
 }
 
 async fn login_form(session: Session) -> Response {
-    // уже залогинен — сразу на дашборд
     if session
         .get::<String>(SESSION_USER_KEY)
         .await
@@ -128,13 +134,17 @@ struct LoginForm {
     password: String,
 }
 
-async fn login_submit(
-    State(config): State<Config>,
-    session: Session,
-    Form(form): Form<LoginForm>,
-) -> Response {
-    let ok = User::load(&form.username, &config.users_dir)
-        .is_some_and(|u| User::verify_password(Some(&u), &form.password));
+async fn login_submit(session: Session, Form(form): Form<LoginForm>) -> Response {
+    let loaded_user = match User::load(&crate::db::get(), &form.username).await {
+        Ok(user) => user,
+        Err(e) => {
+            warn!("Failed to load user '{}': {e}", form.username);
+            None
+        }
+    };
+    let ok = loaded_user
+        .as_ref()
+        .is_some_and(|u| User::verify_password(Some(u), &form.password));
 
     if !ok {
         return Html(
@@ -163,59 +173,385 @@ async fn login_submit(
     Redirect::to("/").into_response()
 }
 
+async fn register_form(session: Session) -> Response {
+    if session
+        .get::<String>(SESSION_USER_KEY)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Redirect::to("/").into_response();
+    }
+    Html(RegisterTemplate { error: None }.render_or_500()).into_response()
+}
+
+#[derive(Deserialize)]
+struct RegisterForm {
+    username: String,
+    password: String,
+}
+
+fn validate_username(username: &str) -> Result<(), &'static str> {
+    if username == "public" {
+        return Err("Логин 'public' зарезервирован");
+    }
+    if !is_valid_username(username) {
+        return Err(
+            "Логин должен быть от 1 до 64 символов и содержать только латинские буквы, цифры, '-', '_' и '.', не начинаясь и не заканчиваясь точкой",
+        );
+    }
+    Ok(())
+}
+
+fn register_error(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(
+            RegisterTemplate {
+                error: Some(message.to_string()),
+            }
+            .render_or_500(),
+        ),
+    )
+        .into_response()
+}
+
+async fn register_submit(session: Session, Form(form): Form<RegisterForm>) -> Response {
+    if let Err(message) = validate_username(&form.username) {
+        return register_error(message);
+    }
+    if form.password.len() < 8 {
+        return register_error("Пароль должен быть не короче 8 символов");
+    }
+
+    match User::load(&crate::db::get(), &form.username).await {
+        Ok(Some(_)) => return register_error("Пользователь с таким логином уже существует"),
+        Ok(None) => {}
+        Err(e) => {
+            warn!("Failed to check user '{}': {e}", form.username);
+            return register_error("Ошибка базы данных");
+        }
+    }
+
+    if let Err(e) = User::create(&crate::db::get(), &form.username, &form.password).await {
+        warn!("Failed to create user '{}': {e}", form.username);
+        return register_error("Не удалось зарегистрировать пользователя");
+    }
+
+    if session
+        .insert(SESSION_USER_KEY, form.username)
+        .await
+        .is_err()
+    {
+        warn!("Failed to create session after registration");
+        return Redirect::to("/login").into_response();
+    }
+
+    Redirect::to("/").into_response()
+}
+
 async fn logout(session: Session) -> Redirect {
     let _ = session.delete().await;
     Redirect::to("/login")
 }
-async fn dashboard(State(config): State<Config>, user: Option<AuthUser>) -> Response {
-    let all = scan_repos(&config.repos_base);
 
-    let (username, own_repos, other_repos) = match user {
-        Some(AuthUser(u)) => {
-            let (own, other): (Vec<_>, Vec<_>) =
-                all.into_iter().partition(|(owner, _)| owner == &u);
-            (
-                Some(u.clone()),
-                build_repo_entries(own, &u, &config),
-                build_repo_entries(other, "public", &config),
-            )
+async fn dashboard(State(config): State<Config>, user: Option<AuthUser>) -> Response {
+    let username = user.map(|AuthUser(u)| u);
+    render_dashboard(&config, username, None).await
+}
+
+async fn render_dashboard(
+    config: &Config,
+    username: Option<String>,
+    error: Option<String>,
+) -> Response {
+    let all = scan_repos(&config.general.repos_base);
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    let mut repos = Vec::new();
+    let mut languages = BTreeSet::new();
+
+    for info in all {
+        let metadata = match metadata_mgr.get_metadata(&info.owner, &info.repo).await {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                warn!("Failed to load metadata for {}/{}: {e}", info.owner, info.repo);
+                continue;
+            }
+        };
+
+        let access = match &username {
+            Some(user) => {
+                if info.owner == *user {
+                    Some((true, user.as_str()))
+                } else if RepositoryMetadataManager::metadata_allows(
+                    &metadata,
+                    &info.owner,
+                    Some(user.as_str()),
+                ) {
+                    let ssh_user = if metadata.visibility == Visibility::Private {
+                        user.as_str()
+                    } else {
+                        "public"
+                    };
+                    Some((false, ssh_user))
+                } else {
+                    None
+                }
+            }
+            None => {
+                if metadata.visibility == Visibility::Public {
+                    Some((false, "public"))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some((is_owner, ssh_user)) = access else {
+            continue;
+        };
+        for language in &info.languages {
+            languages.insert((*language).to_string());
         }
-        None => (None, Vec::new(), build_repo_entries(all, "public", &config)),
-    };
+        repos.push(build_repo_entry(
+            &info,
+            &metadata,
+            is_owner,
+            ssh_user,
+            config,
+            now_ts,
+        ));
+    }
+
+    repos.sort_by(|a, b| {
+        b.updated_ts
+            .cmp(&a.updated_ts)
+            .then_with(|| a.path.cmp(&b.path))
+    });
 
     Html(
         DashboardTemplate {
-            user: username,
-            own_repos,
-            other_repos,
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            repos,
+            languages: languages.into_iter().collect(),
+            error,
         }
         .render_or_500(),
     )
     .into_response()
 }
 
-/// Собирает клон-ссылки (HTTP и SSH) для списка репозиториев.
-/// `ssh_user` — от чьего имени формируется SSH-ссылка: имя владельца для
-/// собственных репозиториев (RW) или "public" для чужих/публичных (RO).
-fn build_repo_entries(
-    repos: Vec<(String, String)>,
+fn avatar_initial(username: Option<&str>) -> String {
+    username
+        .and_then(|user| user.chars().next())
+        .map_or('?', |ch| ch.to_ascii_uppercase())
+        .to_string()
+}
+
+fn build_repo_entry(
+    info: &RepoInfo,
+    metadata: &RepositoryMetadata,
+    is_owner: bool,
     ssh_user: &str,
     config: &Config,
-) -> Vec<RepoEntry> {
-    repos
-        .into_iter()
-        .map(|(owner, repo)| {
-            let path = format!("{owner}/{repo}");
-            RepoEntry {
-                http_url: format!("http://{}:{}/{path}", config.host, config.port),
-                ssh_url: format!(
-                    "ssh://{ssh_user}@{}:{}/{path}",
-                    config.host, config.ssh_port
-                ),
-                path,
+    now_ts: i64,
+) -> RepoEntry {
+    let path = format!("{}/{}", info.owner, info.repo);
+    RepoEntry {
+        http_url: format!("http://{}:{}/{path}", config.http.host, config.http.port),
+        ssh_url: format!(
+            "ssh://{ssh_user}@{}:{}/{path}",
+            config.ssh.host, config.ssh.port
+        ),
+        path,
+        is_private: metadata.visibility == Visibility::Private,
+        is_owner,
+        languages: info.languages.iter().map(|l| (*l).to_string()).collect(),
+        languages_csv: info.languages.join(","),
+        updated_label: format_updated_label(info.updated_ts, now_ts),
+        updated_ts: info.updated_ts,
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateRepoForm {
+    name: String,
+}
+
+fn validate_repo_name(name: &str) -> Result<(), &'static str> {
+    if !is_valid_repo_name(name) {
+        return Err(
+            "Имя репозитория должно быть от 1 до 100 символов и содержать только латинские буквы, цифры, '-', '_' и '.', не начинаясь и не заканчиваясь точкой",
+        );
+    }
+    Ok(())
+}
+
+async fn create_repo(
+    AuthUser(username): AuthUser,
+    State(config): State<Config>,
+    Form(form): Form<CreateRepoForm>,
+) -> Response {
+    let name = form.name.trim();
+    if let Err(message) = validate_repo_name(name) {
+        return render_dashboard(&config, Some(username), Some(message.to_string())).await;
+    }
+
+    let path = config.general.repos_base.join(&username).join(name);
+    if let Err(e) = create_bare_repo(&path) {
+        warn!("Failed to create repository {}/{}: {e}", username, name);
+        return render_dashboard(
+            &config,
+            Some(username),
+            Some(format!("Не удалось создать репозиторий: {e}")),
+        )
+        .await;
+    }
+
+    Redirect::to("/").into_response()
+}
+
+// -------------------- Страница настроек репозитория --------------------
+
+// TODO: добавить переименование репозитория, управление коллабораторами
+// через HTML-формы и удаление репозитория.
+// Сейчас со страницы настроек реализовано только переключение видимости.
+
+#[derive(Deserialize, Default)]
+struct SettingsQuery {
+    saved: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VisibilityForm {
+    visibility: String,
+}
+
+async fn repo_settings(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Query(query): Query<SettingsQuery>,
+) -> Response {
+    if let Err(error) =
+        check_repo_manage_access(&config, &owner, &repo, &username).await
+    {
+        return render_access_error(error);
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let metadata = match metadata_mgr.get_metadata(&owner, &repo).await {
+        Ok(metadata) => metadata,
+        Err(e) => {
+            warn!("Failed to load metadata for {owner}/{repo}: {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить настройки репозитория",
+            );
+        }
+    };
+
+    let is_private = metadata.visibility == Visibility::Private;
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let default_branch = read_default_branch(&repo_path);
+    let path = format!("{owner}/{repo}");
+    let ssh_user = if is_private {
+        username.as_str()
+    } else {
+        "public"
+    };
+    let message = match query.saved.as_deref() {
+        Some("visibility") => Some("Видимость репозитория обновлена".to_string()),
+        _ => None,
+    };
+    let http_url = format!("http://{}:{}/{path}", config.http.host, config.http.port);
+    let ssh_url = format!(
+        "ssh://{ssh_user}@{}:{}/{path}",
+        config.ssh.host, config.ssh.port
+    );
+
+    Html(
+        SettingsTemplate {
+            avatar_initial: avatar_initial(Some(&username)),
+            user: username,
+            owner,
+            repo,
+            is_private,
+            default_branch,
+            collaborators: metadata.collaborators,
+            http_url,
+            ssh_url,
+            message,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+async fn update_repo_visibility_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<VisibilityForm>,
+) -> Response {
+    if let Err(error) =
+        check_repo_manage_access(&config, &owner, &repo, &username).await
+    {
+        return render_access_error(error);
+    }
+
+    let Some(visibility) = Visibility::parse(&form.visibility) else {
+        return render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Неверное значение",
+            "Видимость должна быть public или private",
+        );
+    };
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr.set_visibility(&owner, &repo, visibility).await {
+        Ok(()) => Redirect::to(&format!(
+            "/repo/{owner}/{repo}/settings?saved=visibility"
+        ))
+        .into_response(),
+        Err(e) => {
+            warn!("Failed to update visibility for {owner}/{repo}: {e}");
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось обновить видимость репозитория",
+            )
+        }
+    }
+}
+
+fn read_default_branch(repo_path: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(repo_path.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(ToOwned::to_owned)
+}
+
+fn render_error_page(status: StatusCode, title: &str, message: &str) -> Response {
+    (
+        status,
+        Html(
+            ErrorTemplate {
+                title: title.to_string(),
+                message: message.to_string(),
             }
-        })
-        .collect()
+            .render_or_500(),
+        ),
+    )
+        .into_response()
 }
 
 // -------------------- API обработчики --------------------
@@ -236,56 +572,142 @@ struct ApiResponse {
     message: String,
 }
 
+fn api_response(status: StatusCode, success: bool, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ApiResponse {
+            success,
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn repo_exists(config: &Config, owner: &str, repo: &str) -> bool {
+    if !is_valid_username(owner) || !is_valid_repo_name(repo) {
+        return false;
+    }
+    config.general.repos_base.join(owner).join(repo).is_dir()
+}
+
+#[derive(Clone, Copy)]
+enum ManageAccessError {
+    NotFound,
+    Forbidden,
+    Internal,
+}
+
+fn render_access_error(error: ManageAccessError) -> Response {
+    match error {
+        ManageAccessError::NotFound => render_error_page(
+            StatusCode::NOT_FOUND,
+            "Репозиторий не найден",
+            "Repository not found",
+        ),
+        ManageAccessError::Forbidden => render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You are not the repository owner",
+        ),
+        ManageAccessError::Internal => render_error_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Ошибка сервера",
+            "Failed to check repository access",
+        ),
+    }
+}
+
+async fn check_repo_manage_access(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: &str,
+) -> Result<(), ManageAccessError> {
+    if !repo_exists(config, owner, repo) {
+        return Err(ManageAccessError::NotFound);
+    }
+    if username == owner {
+        return Ok(());
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr.get_metadata(owner, repo).await {
+        Ok(metadata) => {
+            let is_hidden_private = metadata.visibility == Visibility::Private
+                && !RepositoryMetadataManager::metadata_allows(
+                    &metadata,
+                    owner,
+                    Some(username),
+                );
+            if is_hidden_private {
+                Err(ManageAccessError::NotFound)
+            } else {
+                Err(ManageAccessError::Forbidden)
+            }
+        }
+        Err(e) => {
+            warn!("Failed to check repository access for {owner}/{repo}: {e}");
+            Err(ManageAccessError::Internal)
+        }
+    }
+}
+
+async fn ensure_repo_manage_access(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: &str,
+) -> Result<(), Response> {
+    check_repo_manage_access(config, owner, repo, username)
+        .await
+        .map_err(|error| match error {
+            ManageAccessError::NotFound => {
+                api_response(StatusCode::NOT_FOUND, false, "Repository not found")
+            }
+            ManageAccessError::Forbidden => {
+                api_response(StatusCode::FORBIDDEN, false, "You are not the repository owner")
+            }
+            ManageAccessError::Internal => api_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                "Failed to check repository access",
+            ),
+        })
+}
+
 /// Установить видимость репозитория (только для владельца)
 async fn set_repo_visibility(
     AuthUser(username): AuthUser,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
     State(config): State<Config>,
     Json(payload): Json<VisibilityRequest>,
-) -> impl IntoResponse {
-    // Проверяем, что пользователь — владелец
-    if username != owner {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(ApiResponse {
-                success: false,
-                message: "You are not the repository owner".to_string(),
-            }),
-        )
-            .into_response();
+) -> Response {
+    if let Err(response) =
+        ensure_repo_manage_access(&config, &owner, &repo, &username).await
+    {
+        return response;
     }
 
-    // Парсим видимость
-    let Some(visibility) = Visibility::from_str(&payload.visibility) else {
-        return (
+    let Some(visibility) = Visibility::parse(&payload.visibility) else {
+        return api_response(
             StatusCode::BAD_REQUEST,
-            Json(ApiResponse {
-                success: false,
-                message: "Invalid visibility value. Use 'public' or 'private'".to_string(),
-            }),
-        )
-            .into_response();
+            false,
+            "Invalid visibility value. Use 'public' or 'private'",
+        );
     };
 
-    let metadata_mgr = RepositoryMetadataManager::new(config.repos_base);
-
-    match metadata_mgr.set_visibility(&owner, &repo, visibility) {
-        Ok(()) => (
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr.set_visibility(&owner, &repo, visibility).await {
+        Ok(()) => api_response(
             StatusCode::OK,
-            Json(ApiResponse {
-                success: true,
-                message: format!("Repository set to {}", visibility.as_str()),
-            }),
-        )
-            .into_response(),
-        Err(e) => (
+            true,
+            format!("Repository set to {}", visibility.as_str()),
+        ),
+        Err(e) => api_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiResponse {
-                success: false,
-                message: format!("Failed to update visibility: {e}"),
-            }),
-        )
-            .into_response(),
+            false,
+            format!("Failed to update visibility: {e}"),
+        ),
     }
 }
 
@@ -295,38 +717,31 @@ async fn add_collaborator(
     AxumPath((owner, repo)): AxumPath<(String, String)>,
     State(config): State<Config>,
     Json(payload): Json<CollaboratorRequest>,
-) -> impl IntoResponse {
-    // Проверяем, что пользователь — владелец
-    if username != owner {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(ApiResponse {
-                success: false,
-                message: "You are not the repository owner".to_string(),
-            }),
-        )
-            .into_response();
+) -> Response {
+    if let Err(response) =
+        ensure_repo_manage_access(&config, &owner, &repo, &username).await
+    {
+        return response;
+    }
+    if let Err(message) = validate_username(&payload.username) {
+        return api_response(StatusCode::BAD_REQUEST, false, message);
     }
 
-    let metadata_mgr = RepositoryMetadataManager::new(config.repos_base);
-
-    match metadata_mgr.add_collaborator(&owner, &repo, &payload.username) {
-        Ok(()) => (
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr
+        .add_collaborator(&owner, &repo, &payload.username)
+        .await
+    {
+        Ok(()) => api_response(
             StatusCode::OK,
-            Json(ApiResponse {
-                success: true,
-                message: format!("User '{}' added as collaborator", payload.username),
-            }),
-        )
-            .into_response(),
-        Err(e) => (
+            true,
+            format!("User '{}' added as collaborator", payload.username),
+        ),
+        Err(e) => api_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiResponse {
-                success: false,
-                message: format!("Failed to add collaborator: {e}"),
-            }),
-        )
-            .into_response(),
+            false,
+            format!("Failed to add collaborator: {e}"),
+        ),
     }
 }
 
@@ -335,37 +750,30 @@ async fn remove_collaborator(
     AuthUser(username): AuthUser,
     AxumPath((owner, repo, collaborator)): AxumPath<(String, String, String)>,
     State(config): State<Config>,
-) -> impl IntoResponse {
-    // Проверяем, что пользователь — владелец
-    if username != owner {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(ApiResponse {
-                success: false,
-                message: "You are not the repository owner".to_string(),
-            }),
-        )
-            .into_response();
+) -> Response {
+    if let Err(response) =
+        ensure_repo_manage_access(&config, &owner, &repo, &username).await
+    {
+        return response;
+    }
+    if let Err(message) = validate_username(&collaborator) {
+        return api_response(StatusCode::BAD_REQUEST, false, message);
     }
 
-    let metadata_mgr = RepositoryMetadataManager::new(config.repos_base);
-
-    match metadata_mgr.remove_collaborator(&owner, &repo, &collaborator) {
-        Ok(()) => (
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr
+        .remove_collaborator(&owner, &repo, &collaborator)
+        .await
+    {
+        Ok(()) => api_response(
             StatusCode::OK,
-            Json(ApiResponse {
-                success: true,
-                message: format!("User '{collaborator}' removed from collaborators"),
-            }),
-        )
-            .into_response(),
-        Err(e) => (
+            true,
+            format!("User '{collaborator}' removed from collaborators"),
+        ),
+        Err(e) => api_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiResponse {
-                success: false,
-                message: format!("Failed to remove collaborator: {e}"),
-            }),
-        )
-            .into_response(),
+            false,
+            format!("Failed to remove collaborator: {e}"),
+        ),
     }
 }
