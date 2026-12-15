@@ -111,9 +111,17 @@ fn default_commit(repo: &gix::Repository) -> Option<(String, gix::Commit<'_>)> {
     Some((branch.name, commit))
 }
 
+/// Минимальная доля файлов языка, при которой он показывается в дашборде.
+///
+/// Без порога один случайный файл (например, Go-обёртка в C++-проекте или
+/// `Dockerfile`) добавлял бы «язык», которого в проекте фактически нет.
+const MIN_LANGUAGE_SHARE_PERCENT: usize = 5;
+
 #[derive(Default)]
 struct LanguageCounter {
     counts: BTreeMap<&'static str, usize>,
+    /// Заголовочные `.h`-файлы: в C++-проекте они относятся к C++.
+    headers: usize,
 }
 
 impl gix::traverse::tree::Visit for LanguageCounter {
@@ -138,10 +146,11 @@ impl gix::traverse::tree::Visit for LanguageCounter {
         &mut self,
         entry: &gix::objs::tree::EntryRef<'_>,
     ) -> gix::traverse::tree::visit::Action {
-        let name = entry.filename.to_str_lossy();
-        if let Some(language) = language_for_filename(&name) {
-            *self.counts.entry(language).or_insert(0) += 1;
-        }
+        add_language(
+            &mut self.counts,
+            &mut self.headers,
+            &entry.filename.to_str_lossy(),
+        );
         ControlFlow::Continue(true)
     }
 }
@@ -152,9 +161,59 @@ fn detect_languages(tree: &gix::Tree<'_>) -> Vec<&'static str> {
         return Vec::new();
     }
 
-    let mut counts: Vec<(&'static str, usize)> = counter.counts.into_iter().collect();
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    counts.into_iter().map(|(language, _)| language).collect()
+    rank_languages(counter.counts, counter.headers)
+}
+
+/// Учитывает один файл: `.h`-заголовки откладываются отдельно, чтобы потом
+/// отнести их к C++ (если он есть) или к C.
+fn add_language(counts: &mut BTreeMap<&'static str, usize>, headers: &mut usize, name: &str) {
+    let Some(language) = language_for_filename(name) else {
+        return;
+    };
+    let is_header = language == "C"
+        && name
+            .rsplit('/')
+            .next()
+            .is_some_and(|file| file.to_ascii_lowercase().ends_with(".h"));
+    if is_header {
+        *headers += 1;
+    } else {
+        *counts.entry(language).or_insert(0) += 1;
+    }
+}
+
+/// Оставляет только значимые языки: не меньше [`MIN_LANGUAGE_SHARE_PERCENT`]
+/// процентов файлов. Если таких нет, возвращает самый частый язык.
+fn rank_languages(mut counts: BTreeMap<&'static str, usize>, headers: usize) -> Vec<&'static str> {
+    if headers > 0 {
+        let target = if counts.contains_key("C++") {
+            "C++"
+        } else {
+            "C"
+        };
+        *counts.entry(target).or_insert(0) += headers;
+    }
+
+    let total: usize = counts.values().sum();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let mut ranked: Vec<(&'static str, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut languages: Vec<&'static str> = ranked
+        .iter()
+        .filter(|(_, count)| *count * 100 >= total * MIN_LANGUAGE_SHARE_PERCENT)
+        .map(|(language, _)| *language)
+        .collect();
+
+    if languages.is_empty()
+        && let Some((language, _)) = ranked.first()
+    {
+        languages.push(language);
+    }
+    languages
 }
 
 /// Определяет язык по имени файла.
@@ -238,14 +297,11 @@ pub fn detect_languages_from_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
 ) -> Vec<&'static str> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut headers = 0;
     for name in names {
-        if let Some(language) = language_for_filename(name) {
-            *counts.entry(language).or_insert(0) += 1;
-        }
+        add_language(&mut counts, &mut headers, name);
     }
-    let mut counts: Vec<(&'static str, usize)> = counts.into_iter().collect();
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    counts.into_iter().map(|(language, _)| language).collect()
+    rank_languages(counts, headers)
 }
 
 // -------------------- Просмотр дерева и файлов --------------------
@@ -507,6 +563,38 @@ mod tests {
             "README.md",
         ]);
         assert_eq!(languages, vec!["Rust", "C", "Python"]);
+    }
+
+    #[test]
+    fn hides_incidental_languages_below_share_threshold() {
+        // Похоже на i2pd: C++-проект с одним Go-файлом-обёрткой и парой
+        // служебных файлов. Go и CSS не должны попадать в список языков.
+        let mut names: Vec<String> = (0..100).map(|i| format!("src/file{i}.cpp")).collect();
+        names.extend((0..80).map(|i| format!("src/header{i}.h")));
+        names.push("libi2pd_wrapper/api.go".to_string());
+        names.push("docs/style.css".to_string());
+        names.push("docs/print.css".to_string());
+        names.push("Dockerfile".to_string());
+
+        let languages = detect_languages_from_names(names.iter().map(String::as_str));
+        assert_eq!(languages, vec!["C++"]);
+    }
+
+    #[test]
+    fn c_headers_follow_c_when_there_is_no_cpp() {
+        let languages = detect_languages_from_names(["src/main.c", "src/util.c", "src/util.h"]);
+        assert_eq!(languages, vec!["C"]);
+    }
+
+    #[test]
+    fn c_headers_count_as_cpp_in_a_cpp_project() {
+        let mut names: Vec<String> = (0..10).map(|i| format!("src/file{i}.cpp")).collect();
+        names.extend((0..10).map(|i| format!("src/file{i}.h")));
+        names.push("src/legacy.c".to_string());
+        names.push("src/legacy2.c".to_string());
+
+        let languages = detect_languages_from_names(names.iter().map(String::as_str));
+        assert_eq!(languages, vec!["C++", "C"]);
     }
 
     #[test]
