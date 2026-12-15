@@ -1,0 +1,170 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      <span class="top-user">
+        <span class="mini-avatar">{{ avatar_initial }}</span>
+        {{ user }}
+      </span>
+      <a class="btn btn-sm" href="/">Репозитории</a>
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sm">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="admin-page">
+  <h1>Админка</h1>
+  <p class="admin-subtitle">
+    Пользователи, репозитории и pull-зеркала. Общий интервал синхронизации — {{ mirror_interval }} мин.
+  </p>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
+
+  <section class="admin-card">
+    <h2>Новый пользователь</h2>
+    <form class="admin-form" method="post" action="/admin/users">
+      <div class="admin-inline">
+        <input name="username" placeholder="логин" required autocomplete="off">
+        <input name="password" type="password" placeholder="пароль (мин. 8)" required autocomplete="new-password">
+        <label class="settings-checkbox">
+          <input type="checkbox" name="admin" value="on"> администратор
+        </label>
+        <button type="submit" class="btn btn-primary">Создать</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="admin-card">
+    <h2>Пользователи ({{ users.len() }})</h2>
+    <table class="admin-table">
+      <thead>
+        <tr>
+          <th>Логин</th>
+          <th>Роль</th>
+          <th>Пароль</th>
+          <th>SSH-ключи</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td>
+            <span class="admin-mono">{{ u.username }}</span>
+            {% if u.is_self %}<span class="badge badge-muted">это вы</span>{% endif %}
+          </td>
+          <td>
+            {% if u.is_admin %}
+              <span class="badge">админ</span>
+            {% else %}
+              <span class="badge badge-muted">пользователь</span>
+            {% endif %}
+            <form class="admin-inline" method="post" action="/admin/users/{{ u.username }}/admin">
+              {% if u.is_admin %}
+                <button type="submit" name="admin" value="off" class="btn btn-sm" {% if u.is_self %}disabled{% endif %}>Снять</button>
+              {% else %}
+                <button type="submit" name="admin" value="on" class="btn btn-sm">Назначить</button>
+              {% endif %}
+            </form>
+          </td>
+          <td>
+            <form class="admin-inline" method="post" action="/admin/users/{{ u.username }}/password">
+              <input name="password" type="password" placeholder="новый пароль" required autocomplete="new-password">
+              <button type="submit" class="btn btn-sm">Сбросить</button>
+            </form>
+          </td>
+          <td>
+            {% if u.public_keys.is_empty() %}
+              <div class="admin-muted">нет ключей</div>
+            {% endif %}
+            <ul class="admin-keys">
+              {% for key in u.public_keys %}
+              <li>
+                <code>{{ key }}</code>
+                <form class="admin-inline" method="post" action="/admin/users/{{ u.username }}/keys/delete">
+                  <input type="hidden" name="public_key" value="{{ key }}">
+                  <button type="submit" class="btn btn-sm">Удалить</button>
+                </form>
+              </li>
+              {% endfor %}
+            </ul>
+            <form class="admin-inline" method="post" action="/admin/users/{{ u.username }}/keys">
+              <input name="public_key" placeholder="ssh-ed25519 AAAA..." required autocomplete="off">
+              <button type="submit" class="btn btn-sm">Добавить ключ</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="admin-card">
+    <h2>Репозитории ({{ repos.len() }})</h2>
+    <table class="admin-table">
+      <thead>
+        <tr>
+          <th>Репозиторий</th>
+          <th>Видимость</th>
+          <th>Зеркало</th>
+          <th>Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in repos %}
+        <tr>
+          <td>
+            <a class="admin-mono" href="/repo/{{ r.owner }}/{{ r.repo }}">{{ r.path }}</a>
+          </td>
+          <td>
+            {% if r.is_private %}
+              <span class="badge">скрытый</span>
+            {% else %}
+              <span class="badge badge-muted">публичный</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if let Some(url) = r.mirror_url %}
+              <div class="admin-mono">{{ url }}</div>
+              <div class="admin-muted">
+                {% if r.mirror_enabled %}включено{% else %}выключено{% endif %}
+                {% if let Some(interval) = r.mirror_interval %} · {{ interval }} мин{% endif %}
+                {% if let Some(synced) = r.mirror_last_sync %} · {{ synced }}{% endif %}
+                {% if let Some(result) = r.mirror_result %}
+                  · {% if result == "ok" %}ok{% else %}ошибка{% endif %}
+                {% endif %}
+              </div>
+              {% if let Some(err) = r.mirror_error %}
+                <div class="admin-muted">{{ err }}</div>
+              {% endif %}
+              <form class="admin-inline" method="post" action="/admin/repos/{{ r.owner }}/{{ r.repo }}/mirror/sync">
+                <button type="submit" class="btn btn-sm">Синхронизировать</button>
+              </form>
+            {% else %}
+              <span class="admin-muted">—</span>
+            {% endif %}
+          </td>
+          <td>
+            <div class="admin-inline">
+              <a class="btn btn-sm" href="/repo/{{ r.owner }}/{{ r.repo }}/settings">Настройки</a>
+              <form class="admin-inline" method="post" action="/admin/repos/{{ r.owner }}/{{ r.repo }}/delete" onsubmit="return confirm('Удалить репозиторий {{ r.path }}?')">
+                <button type="submit" class="btn btn-sm btn-danger">Удалить</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</div>
+{% endblock %}

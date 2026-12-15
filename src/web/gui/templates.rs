@@ -37,6 +37,7 @@ pub struct RepoEntry {
 pub struct DashboardTemplate {
     pub user: Option<String>,
     pub avatar_initial: String,
+    pub is_admin: bool,
     pub repos: Vec<RepoEntry>,
     pub languages: Vec<String>,
     pub error: Option<String>,
@@ -58,11 +59,14 @@ pub struct FileEntryView {
     pub size_label: String,
 }
 
+// Флаги отображения намеренно плоские: это модель представления, а не домен.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Template)]
 #[template(path = "gui/repo.html")]
 pub struct RepoViewTemplate {
     pub user: Option<String>,
     pub avatar_initial: String,
+    pub is_admin: bool,
     pub owner: String,
     pub repo: String,
     pub is_private: bool,
@@ -79,11 +83,13 @@ pub struct RepoViewTemplate {
     pub ssh_url: String,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Template)]
 #[template(path = "gui/blob.html")]
 pub struct BlobTemplate {
     pub user: Option<String>,
     pub avatar_initial: String,
+    pub is_admin: bool,
     pub owner: String,
     pub repo: String,
     pub is_private: bool,
@@ -101,11 +107,24 @@ pub struct BlobTemplate {
     pub ssh_url: String,
 }
 
+/// Текущие настройки зеркала для страницы настроек.
+#[derive(Clone)]
+pub struct MirrorView {
+    pub url: String,
+    pub username: String,
+    pub enabled: bool,
+    pub interval_minutes: Option<u64>,
+    pub last_sync_label: Option<String>,
+    pub last_result: Option<String>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "gui/settings.html")]
 pub struct SettingsTemplate {
     pub user: String,
     pub avatar_initial: String,
+    pub is_admin: bool,
     pub owner: String,
     pub repo: String,
     pub is_private: bool,
@@ -114,6 +133,46 @@ pub struct SettingsTemplate {
     pub http_url: String,
     pub ssh_url: String,
     pub message: Option<String>,
+    pub error: Option<String>,
+    pub mirror: Option<MirrorView>,
+    pub global_mirror_interval: u64,
+}
+
+/// Пользователь в админ-панели.
+#[derive(Clone)]
+pub struct AdminUserView {
+    pub username: String,
+    pub is_admin: bool,
+    pub public_keys: Vec<String>,
+    pub is_self: bool,
+}
+
+/// Репозиторий в админ-панели.
+#[derive(Clone)]
+pub struct AdminRepoView {
+    pub owner: String,
+    pub repo: String,
+    pub path: String,
+    pub is_private: bool,
+    pub has_mirror: bool,
+    pub mirror_enabled: bool,
+    pub mirror_url: Option<String>,
+    pub mirror_interval: Option<u64>,
+    pub mirror_last_sync: Option<String>,
+    pub mirror_result: Option<String>,
+    pub mirror_error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "gui/admin.html")]
+pub struct AdminTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub users: Vec<AdminUserView>,
+    pub repos: Vec<AdminRepoView>,
+    pub mirror_interval: u64,
+    pub message: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Человекочитаемая подпись «обновлён ...» для списка репозиториев.
@@ -215,6 +274,7 @@ mod tests {
         let dashboard = DashboardTemplate {
             user: Some(payload.to_string()),
             avatar_initial: payload.to_string(),
+            is_admin: false,
             repos: vec![entry(payload)],
             languages: vec![payload.to_string()],
             error: Some(payload.to_string()),
@@ -226,6 +286,7 @@ mod tests {
         let settings = SettingsTemplate {
             user: payload.to_string(),
             avatar_initial: payload.to_string(),
+            is_admin: false,
             owner: payload.to_string(),
             repo: payload.to_string(),
             is_private: true,
@@ -234,14 +295,24 @@ mod tests {
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
             message: Some(payload.to_string()),
+            error: None,
+            mirror: None,
+            global_mirror_interval: 60,
         }
         .render_or_500();
         assert!(settings.contains(escaped));
         assert!(!settings.contains(payload));
+    }
+
+    #[test]
+    fn templates_escape_repo_and_blob_values() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
 
         let repo_view = RepoViewTemplate {
             user: Some(payload.to_string()),
             avatar_initial: payload.to_string(),
+            is_admin: false,
             owner: payload.to_string(),
             repo: payload.to_string(),
             is_private: false,
@@ -272,6 +343,7 @@ mod tests {
         let blob = BlobTemplate {
             user: Some(payload.to_string()),
             avatar_initial: payload.to_string(),
+            is_admin: false,
             owner: payload.to_string(),
             repo: payload.to_string(),
             is_private: true,
@@ -303,6 +375,7 @@ mod tests {
         let dashboard = DashboardTemplate {
             user: Some(payload.to_string()),
             avatar_initial: "A".to_string(),
+            is_admin: false,
             repos: vec![entry(payload)],
             languages: vec![payload.to_string()],
             error: None,
@@ -314,6 +387,7 @@ mod tests {
         let settings = SettingsTemplate {
             user: "alice".to_string(),
             avatar_initial: "A".to_string(),
+            is_admin: false,
             owner: payload.to_string(),
             repo: payload.to_string(),
             is_private: false,
@@ -322,6 +396,17 @@ mod tests {
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
             message: None,
+            error: None,
+            mirror: Some(MirrorView {
+                url: payload.to_string(),
+                username: payload.to_string(),
+                enabled: true,
+                interval_minutes: Some(5),
+                last_sync_label: Some(payload.to_string()),
+                last_result: Some("error".to_string()),
+                last_error: Some(payload.to_string()),
+            }),
+            global_mirror_interval: 60,
         }
         .render_or_500();
         assert!(settings.contains(escaped));
@@ -330,6 +415,7 @@ mod tests {
         let repo_view = RepoViewTemplate {
             user: Some(payload.to_string()),
             avatar_initial: "A".to_string(),
+            is_admin: false,
             owner: payload.to_string(),
             repo: payload.to_string(),
             is_private: false,
@@ -360,6 +446,7 @@ mod tests {
         let blob = BlobTemplate {
             user: Some(payload.to_string()),
             avatar_initial: "A".to_string(),
+            is_admin: false,
             owner: payload.to_string(),
             repo: payload.to_string(),
             is_private: false,
@@ -382,5 +469,40 @@ mod tests {
         .render_or_500();
         assert!(blob.contains(escaped));
         assert!(!blob.contains(payload));
+    }
+
+    #[test]
+    fn admin_template_escapes_user_and_mirror_data() {
+        let payload = r#"" onmouseover="alert(1)"#;
+        let escaped = "&#34; onmouseover=&#34;alert(1)";
+        let admin = AdminTemplate {
+            user: "root".to_string(),
+            avatar_initial: "R".to_string(),
+            users: vec![AdminUserView {
+                username: payload.to_string(),
+                is_admin: true,
+                public_keys: vec![payload.to_string()],
+                is_self: false,
+            }],
+            repos: vec![AdminRepoView {
+                owner: payload.to_string(),
+                repo: payload.to_string(),
+                path: payload.to_string(),
+                is_private: true,
+                has_mirror: true,
+                mirror_enabled: true,
+                mirror_url: Some(payload.to_string()),
+                mirror_interval: Some(5),
+                mirror_last_sync: Some(payload.to_string()),
+                mirror_result: Some("error".to_string()),
+                mirror_error: Some(payload.to_string()),
+            }],
+            mirror_interval: 60,
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(admin.contains(escaped));
+        assert!(!admin.contains(payload));
     }
 }

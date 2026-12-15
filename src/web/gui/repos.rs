@@ -77,17 +77,16 @@ fn inspect_repo(path: &Path, fallback_ts: i64) -> (i64, Vec<&'static str>) {
     let Ok(repo) = gix::open(path) else {
         return (fallback_ts, Vec::new());
     };
+    let Some((_, commit)) = default_commit(&repo) else {
+        return (fallback_ts, Vec::new());
+    };
 
-    let updated_ts = repo
-        .head_commit()
-        .ok()
-        .and_then(|commit| commit.time().ok())
-        .map_or(fallback_ts, |time| time.seconds);
+    let updated_ts = commit.time().ok().map_or(fallback_ts, |time| time.seconds);
 
-    let Ok(tree_id) = repo.head_tree_id() else {
+    let Ok(tree) = commit.tree() else {
         return (updated_ts, Vec::new());
     };
-    let tree_key = tree_id.detach().to_string();
+    let tree_key = tree.id.to_string();
 
     if let Ok(cache) = LANGUAGE_CACHE.lock()
         && let Some((cached_key, languages)) = cache.get(path)
@@ -96,15 +95,20 @@ fn inspect_repo(path: &Path, fallback_ts: i64) -> (i64, Vec<&'static str>) {
         return (updated_ts, languages.clone());
     }
 
-    let languages = repo
-        .head_tree()
-        .map_or_else(|_| Vec::new(), |tree| detect_languages(&tree));
+    let languages = detect_languages(&tree);
 
     if let Ok(mut cache) = LANGUAGE_CACHE.lock() {
         cache.insert(path.to_path_buf(), (tree_key, languages.clone()));
     }
 
     (updated_ts, languages)
+}
+
+/// Ветка по умолчанию и её коммит; `None` для пустого репозитория.
+fn default_commit(repo: &gix::Repository) -> Option<(String, gix::Commit<'_>)> {
+    let branch = crate::git::default_branch::resolve(repo)?;
+    let commit = repo.find_commit(branch.commit_id).ok()?;
+    Some((branch.name, commit))
 }
 
 #[derive(Default)]
@@ -280,11 +284,13 @@ pub struct HeadInfo {
     pub summary: String,
 }
 
-/// Содержимое текущего каталога и информация о `HEAD`.
+/// Содержимое текущего каталога и информация о ветке по умолчанию.
 #[derive(Debug)]
 pub struct TreeView {
     pub entries: Vec<TreeEntry>,
     pub head: Option<HeadInfo>,
+    /// Реально существующая ветка, содержимое которой показано.
+    pub branch: Option<String>,
 }
 
 /// Как показывать содержимое файла.
@@ -302,32 +308,22 @@ pub struct BlobView {
     pub content: BlobContent,
     pub is_symlink: bool,
     pub head: Option<HeadInfo>,
+    /// Реально существующая ветка, из которой прочитан файл.
+    pub branch: Option<String>,
 }
 
 fn git_error(error: impl std::fmt::Display) -> TreeError {
     TreeError::Other(error.to_string())
 }
 
-fn head_info(repo: &gix::Repository) -> Option<HeadInfo> {
-    let commit = repo.head_commit().ok()?;
+fn head_info(commit: &gix::Commit<'_>) -> HeadInfo {
     let short_id = commit.id.to_string().chars().take(7).collect();
     let summary = commit
         .message_raw_sloppy()
         .lines()
         .next()
         .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
-    Some(HeadInfo { short_id, summary })
-}
-
-fn open_tree<'repo>(
-    repo: &'repo gix::Repository,
-    components: &[String],
-) -> Result<gix::Tree<'repo>, TreeError> {
-    let root = repo.head_tree().map_err(|_| TreeError::NoHead)?;
-    if components.is_empty() {
-        return Ok(root);
-    }
-    open_tree_from(&root, components)
+    HeadInfo { short_id, summary }
 }
 
 fn open_tree_from<'repo>(
@@ -349,38 +345,42 @@ fn open_tree_from<'repo>(
 }
 
 fn lookup_file<'repo>(
-    repo: &'repo gix::Repository,
+    root: &gix::Tree<'repo>,
     components: &[String],
 ) -> Result<gix::object::tree::Entry<'repo>, TreeError> {
     let (file_name, parents) = components.split_last().ok_or(TreeError::NotFound)?;
-    let root = repo.head_tree().map_err(|_| TreeError::NoHead)?;
     let tree = if parents.is_empty() {
-        root
+        root.clone()
     } else {
-        open_tree_from(&root, parents)?
+        open_tree_from(root, parents)?
     };
     tree.find_entry(file_name.as_str())
         .map(|entry| entry.to_owned())
         .ok_or(TreeError::NotFound)
 }
 
-/// Читает список файлов и каталогов по пути `components` (от корня `HEAD`).
+/// Читает список файлов и каталогов по пути `components` от корня ветки по умолчанию.
 pub fn tree_view(path: &Path, components: &[String]) -> Result<TreeView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let head = head_info(&repo);
-
-    if repo.head_id().is_err() {
+    let Some((branch, commit)) = default_commit(&repo) else {
         return if components.is_empty() {
             Ok(TreeView {
                 entries: Vec::new(),
-                head,
+                head: None,
+                branch: None,
             })
         } else {
             Err(TreeError::NoHead)
         };
-    }
+    };
 
-    let tree = open_tree(&repo, components)?;
+    let head = head_info(&commit);
+    let root = commit.tree().map_err(git_error)?;
+    let tree = if components.is_empty() {
+        root
+    } else {
+        open_tree_from(&root, components)?
+    };
     let mut entries = Vec::new();
 
     for entry in tree.iter() {
@@ -409,14 +409,22 @@ pub fn tree_view(path: &Path, components: &[String]) -> Result<TreeView, TreeErr
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    Ok(TreeView { entries, head })
+    Ok(TreeView {
+        entries,
+        head: Some(head),
+        branch: Some(branch),
+    })
 }
 
-/// Читает файл по пути `components` (от корня `HEAD`).
+/// Читает файл по пути `components` от корня ветки по умолчанию.
 pub fn blob_view(path: &Path, components: &[String]) -> Result<BlobView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let head = head_info(&repo);
-    let entry = lookup_file(&repo, components)?;
+    let Some((branch, commit)) = default_commit(&repo) else {
+        return Err(TreeError::NoHead);
+    };
+    let head = head_info(&commit);
+    let root = commit.tree().map_err(git_error)?;
+    let entry = lookup_file(&root, components)?;
     let kind = entry.mode().kind();
     if matches!(kind, EntryKind::Tree | EntryKind::Commit) {
         return Err(TreeError::NotFile);
@@ -439,7 +447,8 @@ pub fn blob_view(path: &Path, components: &[String]) -> Result<BlobView, TreeErr
         size,
         content,
         is_symlink: kind == EntryKind::Link,
-        head,
+        head: Some(head),
+        branch: Some(branch),
     })
 }
 

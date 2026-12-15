@@ -116,11 +116,24 @@ async fn check_authorization(
         return Err(HandlerError::NotFound("Repository not found"));
     }
 
-    if is_push && auth.username != owner {
-        warn!(%addr, user = %auth.username, owner = %owner, repo = %repo_name, "Forbidden: push access denied");
-        return Err(HandlerError::Forbidden(
-            "Push access denied: you are not the repository owner",
-        ));
+    if is_push {
+        if auth.username != owner {
+            warn!(%addr, user = %auth.username, owner = %owner, repo = %repo_name, "Forbidden: push access denied");
+            return Err(HandlerError::Forbidden(
+                "Push access denied: you are not the repository owner",
+            ));
+        }
+        // Зеркала read-only: их обновляет только планировщик.
+        match metadata_mgr.is_mirror(owner, repo_name).await {
+            Ok(true) => {
+                warn!(%addr, user = %auth.username, repo = %repo_name, "Forbidden: push to mirror");
+                return Err(HandlerError::Forbidden(
+                    "Push denied: repository is a read-only mirror",
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => warn!("Failed to check mirror status for {owner}/{repo_name}: {e}"),
+        }
     }
 
     Ok(())

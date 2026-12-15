@@ -1,19 +1,11 @@
 use crate::{
-    auth::User,
-    config::Config,
-    get_repos_base,
-    git::pkt_line_err,
-    repo_meta::RepositoryMetadataManager,
-    sec::seccomp::setup_seccomp,
+    auth::User, config::Config, get_repos_base, git::pkt_line_err,
+    repo_meta::RepositoryMetadataManager, sec::seccomp::setup_seccomp,
 };
 use bytes::Bytes;
 use russh::{
     Channel, ChannelId, Preferred,
-    keys::{
-        PrivateKey,
-        key::safe_rng,
-        ssh_key::LineEnding,
-    },
+    keys::{PrivateKey, key::safe_rng, ssh_key::LineEnding},
     server::{self, Auth, Msg, Server as _, Session},
 };
 use std::{
@@ -217,19 +209,32 @@ impl server::Handler for Handler {
             return Ok(());
         }
 
-        // push только owner
-        if service == "receive-pack" && user != owner {
-            warn!("push denied: user={} owner={} repo={}", user, owner, repo);
-            let handle = session.handle();
-            session.channel_success(channel)?;
-            let _ = session.data(
-                channel,
-                pkt_line_err("Push access denied: not the repository owner"),
-            );
-            let _ = handle.exit_status_request(channel, 1).await;
-            let _ = session.eof(channel);
-            let _ = session.close(channel);
-            return Ok(());
+        // push только owner и никогда в зеркало
+        if service == "receive-pack" {
+            let is_mirror = metadata_mgr
+                .is_mirror(owner, repo_name)
+                .await
+                .unwrap_or(false);
+            let denial = if is_mirror {
+                Some("Push denied: repository is a read-only mirror")
+            } else if user != owner {
+                Some("Push access denied: not the repository owner")
+            } else {
+                None
+            };
+            if let Some(message) = denial {
+                warn!(
+                    "push denied: user={} owner={} repo={} ({message})",
+                    user, owner, repo
+                );
+                let handle = session.handle();
+                session.channel_success(channel)?;
+                let _ = session.data(channel, pkt_line_err(message));
+                let _ = handle.exit_status_request(channel, 1).await;
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
+                return Ok(());
+            }
         }
 
         info!(

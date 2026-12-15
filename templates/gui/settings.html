@@ -9,6 +9,9 @@
         <span class="mini-avatar">{{ avatar_initial }}</span>
         {{ user }}
       </span>
+      {% if is_admin %}
+        <a class="btn btn-sm" href="/admin">Админка</a>
+      {% endif %}
       <form method="post" action="/logout" style="margin:0">
         <button type="submit" class="btn btn-sm">Выйти</button>
       </form>
@@ -28,6 +31,9 @@
   {% if let Some(msg) = message %}
     <div class="flash flash-success">{{ msg }}</div>
   {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
 
   <div class="settings-layout">
     <aside class="settings-nav">
@@ -35,9 +41,11 @@
       <div class="settings-nav-group">Доступ</div>
       <a class="settings-nav-item" href="#visibility">Видимость</a>
       <a class="settings-nav-item" href="#collaborators">Коллабораторы <span class="todo-tag">TODO</span></a>
+      <div class="settings-nav-group">Синхронизация</div>
+      <a class="settings-nav-item" href="#mirror">Зеркало</a>
       <div class="settings-nav-group">Репозиторий</div>
       <a class="settings-nav-item" href="#rename">Переименование <span class="todo-tag">TODO</span></a>
-      <a class="settings-nav-item" href="#danger">Удаление <span class="todo-tag">TODO</span></a>
+      <a class="settings-nav-item" href="#danger">Удаление</a>
     </aside>
 
     <main class="settings-main">
@@ -111,16 +119,102 @@
         <p class="todo-note">TODO: добавление и удаление коллабораторов со страницы настроек (пока доступно через REST API).</p>
       </section>
 
+      <section id="mirror" class="settings-box">
+        <h2>Зеркало (pull)</h2>
+        <p class="settings-hint">
+          Репозиторий обновляется с другого сервера и доступен только на чтение:
+          push в зеркало запрещён. Обновление выполняет планировщик, интервал по умолчанию —
+          {{ global_mirror_interval }} мин.
+        </p>
+
+        {% if let Some(m) = mirror %}
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Upstream</div>
+              <div class="settings-hint"><code>{{ m.url }}</code></div>
+            </div>
+            <span class="badge">{% if m.enabled %}включено{% else %}выключено{% endif %}</span>
+          </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Расписание</div>
+              <div class="settings-hint">
+                {% if let Some(interval) = m.interval_minutes %}
+                  каждый {{ interval }} мин
+                {% else %}
+                  общий интервал ({{ global_mirror_interval }} мин)
+                {% endif %}
+                {% if let Some(label) = m.last_sync_label %} · {{ label }}{% endif %}
+              </div>
+            </div>
+            {% if let Some(result) = m.last_result %}
+              <span class="badge {% if result != "ok" %}badge-danger{% endif %}">
+                {% if result == "ok" %}успешно{% else %}ошибка{% endif %}
+              </span>
+            {% endif %}
+          </div>
+          {% if let Some(err) = m.last_error %}
+            <p class="todo-note">Последняя ошибка: {{ err }}</p>
+          {% endif %}
+          <div class="settings-actions">
+            <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/mirror/sync">
+              <button type="submit" class="btn">Синхронизировать сейчас</button>
+            </form>
+            <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/mirror/delete">
+              <button type="submit" class="btn btn-danger">Отключить зеркало</button>
+            </form>
+          </div>
+        {% else %}
+          <p class="settings-hint">Зеркало не настроено.</p>
+        {% endif %}
+
+        <form class="settings-form" method="post" action="/repo/{{ owner }}/{{ repo }}/settings/mirror">
+          <div class="settings-field">
+            <label for="mirror-url">URL upstream</label>
+            <input id="mirror-url" name="url" type="text" placeholder="https://example.com/owner/repo.git" required value="{% if let Some(m) = mirror %}{{ m.url }}{% endif %}">
+          </div>
+          <div class="settings-field">
+            <label for="mirror-username">Логин (необязательно)</label>
+            <input id="mirror-username" name="username" type="text" autocomplete="off" value="{% if let Some(m) = mirror %}{{ m.username }}{% endif %}">
+          </div>
+          <div class="settings-field">
+            <label for="mirror-password">Пароль или токен (необязательно)</label>
+            <input id="mirror-password" name="password" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
+          </div>
+          <div class="settings-field">
+            <label for="mirror-interval">Свой интервал, мин (пусто — общий)</label>
+            <input id="mirror-interval" name="interval_minutes" type="number" min="1" placeholder="{{ global_mirror_interval }}" value="{% if let Some(m) = mirror %}{% if let Some(interval) = m.interval_minutes %}{{ interval }}{% endif %}{% endif %}">
+          </div>
+          <label class="settings-checkbox">
+            <input type="checkbox" name="enabled" value="on" {% if let Some(m) = mirror %}{% if m.enabled %}checked{% endif %}{% else %}checked{% endif %}>
+            Обновлять по таймеру
+          </label>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary">Сохранить зеркало</button>
+          </div>
+        </form>
+      </section>
+
       {# TODO: переименование репозитория (перемещение bare-каталога и обновление метаданных). #}
       <section id="rename" class="settings-section">
         <h2>Переименование</h2>
         <p class="todo-note">TODO: переименование репозитория.</p>
       </section>
 
-      {# TODO: удаление репозитория с подтверждением и удалением метаданных. #}
-      <section id="danger" class="settings-section">
-        <h2>Danger Zone</h2>
-        <p class="todo-note">TODO: удаление репозитория.</p>
+      <section id="danger" class="settings-box settings-danger">
+        <h2>Удаление репозитория</h2>
+        <p class="settings-hint">
+          Действие необратимо: удаляются bare-каталог и метаданные репозитория.
+        </p>
+        <form class="settings-form" method="post" action="/repo/{{ owner }}/{{ repo }}/settings/delete">
+          <div class="settings-field">
+            <label for="delete-confirm">Введите <code>{{ owner }}/{{ repo }}</code> для подтверждения</label>
+            <input id="delete-confirm" name="confirm" type="text" autocomplete="off" required>
+          </div>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-danger">Удалить репозиторий</button>
+          </div>
+        </form>
       </section>
     </main>
   </div>

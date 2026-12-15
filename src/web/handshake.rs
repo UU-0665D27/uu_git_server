@@ -1,4 +1,4 @@
-use crate::validate::parse_repo_path;
+use crate::{git::default_branch, validate::parse_repo_path};
 use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -83,6 +83,18 @@ fn build_advertisement_body(repo: &gix::Repository, service_str: &str) -> Option
 
     let mut advertised = if let Ok(head_id) = repo.head_id() {
         let line = format!("{} HEAD\0{capabilities}\n", head_id.detach());
+        writer.write_all(line.as_bytes()).ok()?;
+        true
+    } else if let Some(branch) = default_branch::resolve(repo) {
+        // `HEAD` указывает на несуществующую ветку (обычно `main`), но в
+        // репозитории есть реальные ветки. Рекламируем рабочую ветку как
+        // `HEAD`, иначе `git clone` не сможет сделать checkout.
+        let symref = if branch.full_name.starts_with("refs/") {
+            format!(" symref={}", branch.symref())
+        } else {
+            String::new()
+        };
+        let line = format!("{} HEAD\0{capabilities}{symref}\n", branch.commit_id);
         writer.write_all(line.as_bytes()).ok()?;
         true
     } else {
@@ -184,6 +196,49 @@ mod tests {
         assert!(text.contains("side-band-64k"));
         assert!(text.contains("multi_ack_detailed"));
         assert!(text.contains("no-done"));
+    }
+
+    #[tokio::test]
+    async fn dangling_head_advertises_existing_branch_as_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("alice/repo");
+        let repo = gix::init_bare(&repo_dir).unwrap();
+
+        let tree = repo
+            .write_object(gix::objs::Tree::default())
+            .unwrap()
+            .detach();
+        let commit = repo
+            .new_commit("initial", tree, gix::commit::NO_PARENT_IDS)
+            .unwrap()
+            .id;
+        repo.reference(
+            "refs/heads/master",
+            commit,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "",
+        )
+        .unwrap();
+        // Так выглядит репозиторий, созданный с `init.defaultBranch=main`,
+        // в который запушили только `master`.
+        std::fs::write(repo_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let response = handshake(dir.path(), "git-upload-pack", "alice/repo")
+            .expect("must advertise dangling-head repo");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+
+        assert!(
+            text.contains(&format!("{commit} HEAD\0")),
+            "HEAD must point at the existing branch: {text}"
+        );
+        assert!(
+            text.contains("symref=HEAD:refs/heads/master"),
+            "must advertise symref to the real branch: {text}"
+        );
+        assert!(text.contains("refs/heads/master"), "got: {text}");
     }
 
     #[test]

@@ -30,12 +30,48 @@ impl Visibility {
     }
 }
 
+/// Конфигурация и последнее состояние pull-зеркала.
+///
+/// Хранится вложенным документом `mirror` в `repo_metadata`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MirrorConfig {
+    /// URL upstream-репозитория (http/https/ssh).
+    pub url: String,
+    /// Логин для upstream (необязательно).
+    #[serde(default)]
+    pub username: String,
+    /// Пароль или токен для upstream (необязательно).
+    #[serde(default)]
+    pub password: String,
+    /// Выполнять ли синхронизацию по таймеру.
+    #[serde(default = "default_mirror_enabled")]
+    pub enabled: bool,
+    /// Собственный интервал в минутах; `None` — глобальный из config.toml.
+    #[serde(default)]
+    pub interval_minutes: Option<u64>,
+    /// Unix-время последней попытки синхронизации.
+    #[serde(default)]
+    pub last_sync_at: Option<i64>,
+    /// `ok` или `error`.
+    #[serde(default)]
+    pub last_result: Option<String>,
+    /// Текст последней ошибки, если была.
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+const fn default_mirror_enabled() -> bool {
+    true
+}
+
 /// Метаданные репозитория
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryMetadata {
     pub visibility: Visibility,
     #[serde(default)]
     pub collaborators: Vec<String>,
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
 }
 
 impl Default for RepositoryMetadata {
@@ -43,8 +79,27 @@ impl Default for RepositoryMetadata {
         Self {
             visibility: Visibility::Public,
             collaborators: Vec::new(),
+            mirror: None,
         }
     }
+}
+
+/// Зеркало, готовое к синхронизации планировщиком.
+#[derive(Debug, Clone)]
+pub struct MirrorEntry {
+    pub owner: String,
+    pub repo: String,
+    pub mirror: MirrorConfig,
+}
+
+/// Извлекает `owner`/`repo` из документа `repo_metadata`, с fallback на `_id`.
+fn repository_from_document(document: &mongodb::bson::Document) -> Option<(String, String)> {
+    if let (Ok(owner), Ok(repo)) = (document.get_str("owner"), document.get_str("repo")) {
+        return Some((owner.to_string(), repo.to_string()));
+    }
+    let id = document.get_str("_id").ok()?;
+    let (owner, repo) = id.split_once('/')?;
+    Some((owner.to_string(), repo.to_string()))
 }
 
 /// Менеджер метаданных репозиториев (хранилище в MongoDB).
@@ -64,11 +119,7 @@ impl RepositoryMetadataManager {
 
     /// Проверяет доступ к репозиторию по уже загруженным метаданным.
     #[must_use]
-    pub fn metadata_allows(
-        metadata: &RepositoryMetadata,
-        owner: &str,
-        user: Option<&str>,
-    ) -> bool {
+    pub fn metadata_allows(metadata: &RepositoryMetadata, owner: &str, user: Option<&str>) -> bool {
         if metadata.visibility == Visibility::Public {
             return true;
         }
@@ -109,10 +160,22 @@ impl RepositoryMetadataManager {
                     .collect()
             },
         );
+        let mirror =
+            document.get_document("mirror").ok().and_then(
+                |doc| match mongodb::bson::from_document::<MirrorConfig>(doc.clone()) {
+                    Ok(mirror) if !mirror.url.is_empty() => Some(mirror),
+                    Ok(_) => None,
+                    Err(e) => {
+                        warn!("Failed to parse mirror config for {owner}/{repo}: {e}");
+                        None
+                    }
+                },
+            );
 
         Ok(RepositoryMetadata {
             visibility,
             collaborators,
+            mirror,
         })
     }
 
@@ -137,6 +200,123 @@ impl RepositoryMetadataManager {
         Ok(())
     }
 
+    /// Сохранить настройки зеркала (не трогая состояние последней синхронизации,
+    /// которое вызывающий код передаёт в `mirror` как есть).
+    pub async fn set_mirror(
+        &self,
+        owner: &str,
+        repo: &str,
+        mirror: &MirrorConfig,
+    ) -> anyhow::Result<()> {
+        let mirror_document = mongodb::bson::to_document(mirror)?;
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! {
+                    "$set": { "mirror": mirror_document },
+                    "$setOnInsert": {
+                        "owner": owner,
+                        "repo": repo,
+                        "visibility": Visibility::Public.as_str(),
+                        "collaborators": []
+                    }
+                },
+            )
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    /// Удалить документ метаданных (при удалении репозитория).
+    pub async fn delete_metadata(&self, owner: &str, repo: &str) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .delete_one(doc! { "_id": Self::document_id(owner, repo) })
+            .await?;
+        Ok(())
+    }
+
+    /// Удалить настройки зеркала.
+    pub async fn remove_mirror(&self, owner: &str, repo: &str) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! { "$unset": { "mirror": "" } },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Записать результат последней попытки синхронизации.
+    pub async fn update_mirror_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        synced_at: i64,
+        result: &str,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! {
+                    "_id": Self::document_id(owner, repo),
+                    "mirror.url": { "$exists": true }
+                },
+                doc! {
+                    "$set": {
+                        "mirror.last_sync_at": synced_at,
+                        "mirror.last_result": result,
+                        "mirror.last_error": error
+                    }
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Все включённые зеркала (для фонового планировщика).
+    pub async fn list_enabled_mirrors(&self) -> anyhow::Result<Vec<MirrorEntry>> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        let mut cursor = collection
+            .find(doc! {
+                "mirror.enabled": true,
+                "mirror.url": { "$nin": ["", null] }
+            })
+            .await?;
+        let mut mirrors = Vec::new();
+        while cursor.advance().await? {
+            let document = cursor.deserialize_current()?;
+            let Some(mirror_document) = document.get_document("mirror").ok() else {
+                continue;
+            };
+            let mirror = match mongodb::bson::from_document::<MirrorConfig>(mirror_document.clone())
+            {
+                Ok(mirror) if !mirror.url.is_empty() => mirror,
+                Ok(_) => continue,
+                Err(e) => {
+                    warn!("Failed to parse mirror config in repo_metadata: {e}");
+                    continue;
+                }
+            };
+            let Some((owner, repo)) = repository_from_document(&document) else {
+                warn!(
+                    "Mirror document has no owner/repo: {:?}",
+                    document.get("_id")
+                );
+                continue;
+            };
+            mirrors.push(MirrorEntry {
+                owner,
+                repo,
+                mirror,
+            });
+        }
+        Ok(mirrors)
+    }
+
     /// Проверить, имеет ли пользователь доступ к репозиторию (чтение).
     pub async fn can_access(
         &self,
@@ -145,7 +325,19 @@ impl RepositoryMetadataManager {
         user: Option<&str>,
     ) -> anyhow::Result<bool> {
         let metadata = self.get_metadata(owner, repo).await?;
-        Ok(Self::metadata_allows(&metadata, owner, user))
+        if Self::metadata_allows(&metadata, owner, user) {
+            return Ok(true);
+        }
+        // Администратор читает все репозитории, включая скрытые.
+        let Some(username) = user else {
+            return Ok(false);
+        };
+        Ok(crate::auth::User::is_admin_user(&self.db, username).await)
+    }
+
+    /// Настроено ли у репозитория зеркало (такие репозитории read-only).
+    pub async fn is_mirror(&self, owner: &str, repo: &str) -> anyhow::Result<bool> {
+        Ok(self.get_metadata(owner, repo).await?.mirror.is_some())
     }
 
     /// Добавить коллаборатора.
@@ -192,11 +384,7 @@ impl RepositoryMetadataManager {
 
     /// Получить список коллабораторов.
     #[allow(dead_code)]
-    pub async fn get_collaborators(
-        &self,
-        owner: &str,
-        repo: &str,
-    ) -> anyhow::Result<Vec<String>> {
+    pub async fn get_collaborators(&self, owner: &str, repo: &str) -> anyhow::Result<Vec<String>> {
         let metadata = self.get_metadata(owner, repo).await?;
         Ok(metadata.collaborators)
     }
@@ -283,6 +471,7 @@ mod tests {
         RepositoryMetadata {
             visibility,
             collaborators: collaborators.iter().map(ToString::to_string).collect(),
+            mirror: None,
         }
     }
 

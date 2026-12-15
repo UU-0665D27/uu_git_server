@@ -12,6 +12,36 @@ pub struct Config {
     pub ssh: SshConfig,
     #[serde(default)]
     pub mongodb: MongoConfig,
+    #[serde(default)]
+    pub admin: AdminConfig,
+    #[serde(default)]
+    pub mirror: MirrorGlobalConfig,
+}
+
+/// Аккаунт администратора, создаваемый при старте, если его ещё нет.
+///
+/// Пароль из конфига используется только при создании пользователя:
+/// смена пароля через веб не перезаписывается при следующем запуске.
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
+pub struct AdminConfig {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// Глобальные настройки зеркал (pull).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct MirrorGlobalConfig {
+    /// Интервал по умолчанию для репозиториев без собственного значения.
+    #[serde(default = "default_mirror_interval_minutes")]
+    pub interval_minutes: u64,
+    /// Как часто фоновый планировщик проверяет, какие зеркала пора обновлять.
+    #[serde(default = "default_mirror_tick_seconds")]
+    pub tick_seconds: u64,
+    /// Глобальный выключатель фоновой синхронизации.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -91,6 +121,16 @@ impl Default for MongoConfig {
     }
 }
 
+impl Default for MirrorGlobalConfig {
+    fn default() -> Self {
+        Self {
+            interval_minutes: default_mirror_interval_minutes(),
+            tick_seconds: default_mirror_tick_seconds(),
+            enabled: default_true(),
+        }
+    }
+}
+
 fn default_host() -> String {
     "127.0.0.1".to_string()
 }
@@ -109,6 +149,18 @@ const fn default_ssh_port() -> u16 {
 
 const fn default_mongodb_port() -> u16 {
     27017
+}
+
+const fn default_mirror_interval_minutes() -> u64 {
+    60
+}
+
+const fn default_mirror_tick_seconds() -> u64 {
+    30
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 fn default_mongodb_db() -> String {
@@ -180,6 +232,11 @@ mod tests {
         assert_eq!(cfg.mongodb.db, "uu_git_server");
         assert_eq!(cfg.mongodb.auth_source, "admin");
         assert_eq!(cfg.general.repos_base, PathBuf::from("/tmp/git-server"));
+        assert_eq!(cfg.admin.username, "");
+        assert_eq!(cfg.admin.password, "");
+        assert_eq!(cfg.mirror.interval_minutes, 60);
+        assert_eq!(cfg.mirror.tick_seconds, 30);
+        assert!(cfg.mirror.enabled);
     }
 
     #[test]
@@ -204,6 +261,15 @@ mod tests {
             user = "app"
             password = "secret"
             auth_source = "admin"
+
+            [admin]
+            username = "root"
+            password = "admin-password"
+
+            [mirror]
+            interval_minutes = 15
+            tick_seconds = 5
+            enabled = false
             "#,
         )
         .unwrap();
@@ -217,6 +283,11 @@ mod tests {
         assert_eq!(cfg.mongodb.user, "app");
         assert_eq!(cfg.mongodb.password, "secret");
         assert_eq!(cfg.mongodb.auth_source, "admin");
+        assert_eq!(cfg.admin.username, "root");
+        assert_eq!(cfg.admin.password, "admin-password");
+        assert_eq!(cfg.mirror.interval_minutes, 15);
+        assert_eq!(cfg.mirror.tick_seconds, 5);
+        assert!(!cfg.mirror.enabled);
     }
 
     #[test]

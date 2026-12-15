@@ -10,6 +10,9 @@
           <span class="mini-avatar">{{ avatar_initial }}</span>
           {{ u }}
         </span>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
         <form method="post" action="/logout" style="margin:0">
           <button type="submit" class="btn btn-sm">Выйти</button>
         </form>

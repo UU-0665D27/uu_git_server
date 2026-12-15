@@ -5,7 +5,7 @@ use mongodb::{
     options::IndexOptions,
 };
 use std::time::Duration;
-use tower_sessions::{session_store, session::Id, session::Record, SessionStore};
+use tower_sessions::{SessionStore, session::Id, session::Record, session_store};
 
 use tower_sessions::cookie::time;
 
@@ -117,11 +117,8 @@ impl SessionStore for MongoSessionStore {
             }
         };
 
-        Some(
-            rmp_serde::from_slice(bytes)
-                .map_err(|e| session_store::Error::Decode(e.to_string())),
-        )
-        .transpose()
+        Some(rmp_serde::from_slice(bytes).map_err(|e| session_store::Error::Decode(e.to_string())))
+            .transpose()
     }
 
     async fn delete(&self, session_id: &Id) -> session_store::Result<()> {

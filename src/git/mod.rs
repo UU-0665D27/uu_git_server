@@ -1,4 +1,5 @@
 pub mod create_bare_repo;
+pub mod default_branch;
 use bytes::Bytes;
 #[must_use]
 pub fn pkt_line_err(msg: &str) -> Bytes {

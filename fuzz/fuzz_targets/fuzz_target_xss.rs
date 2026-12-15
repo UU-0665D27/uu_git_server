@@ -3,8 +3,9 @@
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
 use uu_git_server::web::gui::templates::{
-    BlobTemplate, Breadcrumb, DashboardTemplate, ErrorTemplate, FileEntryView, LoginTemplate,
-    RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+    AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, DashboardTemplate,
+    ErrorTemplate, FileEntryView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500,
+    RepoEntry, RepoViewTemplate, SettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -81,6 +82,7 @@ fuzz_target!(|data: &[u8]| {
     let dashboard_error = DashboardTemplate {
         user: None,
         avatar_initial: "?".to_string(),
+        is_admin: false,
         repos: Vec::new(),
         languages: Vec::new(),
         error: Some(raw.clone()),
@@ -108,6 +110,7 @@ fuzz_target!(|data: &[u8]| {
     let dashboard_stored = DashboardTemplate {
         user: Some(raw.clone()),
         avatar_initial: raw.clone(),
+        is_admin: false,
         repos: vec![entry.clone(), entry],
         languages: vec![raw.clone()],
         error: None,
@@ -124,6 +127,7 @@ fuzz_target!(|data: &[u8]| {
     let settings = SettingsTemplate {
         user: raw.clone(),
         avatar_initial: raw.clone(),
+        is_admin: false,
         owner: raw.clone(),
         repo: raw.clone(),
         is_private: false,
@@ -132,6 +136,17 @@ fuzz_target!(|data: &[u8]| {
         http_url: raw.clone(),
         ssh_url: raw.clone(),
         message: Some(raw.clone()),
+        error: Some(raw.clone()),
+        mirror: Some(MirrorView {
+            url: raw.clone(),
+            username: raw.clone(),
+            enabled: true,
+            interval_minutes: Some(5),
+            last_sync_label: Some(raw.clone()),
+            last_result: Some("error".to_string()),
+            last_error: Some(raw.clone()),
+        }),
+        global_mirror_interval: 60,
     }
     .render_or_500();
     assert_escaped(&settings, &raw, &escaped, "settings page");
@@ -140,6 +155,7 @@ fuzz_target!(|data: &[u8]| {
     let repo_view = RepoViewTemplate {
         user: Some(raw.clone()),
         avatar_initial: raw.clone(),
+        is_admin: false,
         owner: raw.clone(),
         repo: raw.clone(),
         is_private: false,
@@ -170,6 +186,7 @@ fuzz_target!(|data: &[u8]| {
     let blob = BlobTemplate {
         user: Some(raw.clone()),
         avatar_initial: raw.clone(),
+        is_admin: false,
         owner: raw.clone(),
         repo: raw.clone(),
         is_private: true,
@@ -191,4 +208,34 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&blob, &raw, &escaped, "blob page");
+
+    // Админка: логины, SSH-ключи, пути репозиториев, URL и ошибки зеркал.
+    let admin = AdminTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        users: vec![AdminUserView {
+            username: raw.clone(),
+            is_admin: true,
+            public_keys: vec![raw.clone()],
+            is_self: false,
+        }],
+        repos: vec![AdminRepoView {
+            owner: raw.clone(),
+            repo: raw.clone(),
+            path: raw.clone(),
+            is_private: true,
+            has_mirror: true,
+            mirror_enabled: true,
+            mirror_url: Some(raw.clone()),
+            mirror_interval: Some(5),
+            mirror_last_sync: Some(raw.clone()),
+            mirror_result: Some("error".to_string()),
+            mirror_error: Some(raw.clone()),
+        }],
+        mirror_interval: 60,
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&admin, &raw, &escaped, "admin page");
 });

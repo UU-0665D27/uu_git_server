@@ -6,8 +6,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use uu_git_server::{
-    auth, config, config::Config, db, init_repos_base, repo_meta, ssh, web,
-    web::handler,
+    auth, config, config::Config, db, init_repos_base, mirror, repo_meta, ssh, web, web::handler,
 };
 
 #[tokio::main]
@@ -25,9 +24,14 @@ async fn main() -> anyhow::Result<()> {
     // Импорт старых пользователей из фиксированного каталога ./users, если он есть.
     auth::User::migrate_from_dir(Path::new("users")).await?;
     repo_meta::RepositoryMetadataManager::migrate_from_files(&config.general.repos_base).await?;
+    // Администратор из секции [admin] конфига (создаётся один раз).
+    auth::User::ensure_admin(&config.admin).await?;
 
     // Сохраняем базовую директорию в глобальную переменную
     init_repos_base(config.general.repos_base.clone());
+
+    // Фоновый планировщик pull-зеркал
+    mirror::spawn(config.clone());
 
     let http_config = config.clone();
     let ssh_config = config;

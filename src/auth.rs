@@ -19,6 +19,9 @@ pub struct User {
     /// Список публичных SSH-ключей в формате OpenSSH (например "ssh-ed25519 AAAA...")
     #[serde(default)]
     pub public_keys: Vec<String>,
+    /// Администратор может управлять всеми пользователями и репозиториями.
+    #[serde(default)]
+    pub is_admin: bool,
 }
 /// Валидный argon2-хэш от произвольного пароля, используется только
 /// чтобы выравнять время ответа, когда пользователь не найден.
@@ -44,6 +47,16 @@ impl User {
 
     /// Создаёт нового пользователя в MongoDB с Argon2-хешем пароля.
     pub async fn create(db: &Database, username: &str, password: &str) -> anyhow::Result<Self> {
+        Self::create_with_role(db, username, password, false).await
+    }
+
+    /// Создаёт пользователя с явно заданным флагом администратора.
+    pub async fn create_with_role(
+        db: &Database,
+        username: &str,
+        password: &str,
+        is_admin: bool,
+    ) -> anyhow::Result<Self> {
         let password_hash = Argon2::default()
             .hash_password(password.as_bytes())
             .map_err(|e| anyhow::anyhow!("Failed to hash password: {e}"))?
@@ -52,15 +65,135 @@ impl User {
             username: username.to_string(),
             password_hash,
             public_keys: Vec::new(),
+            is_admin,
         };
 
         let mut document = mongodb::bson::to_document(&user)?;
         document.insert("_id", username);
-        crate::db::users_collection(db)
-            .insert_one(document)
-            .await?;
+        crate::db::users_collection(db).insert_one(document).await?;
 
         Ok(user)
+    }
+
+    /// Загружает всех пользователей (для админ-панели).
+    pub async fn list_all(db: &Database) -> anyhow::Result<Vec<Self>> {
+        let collection = crate::db::users_collection(db);
+        let mut cursor = collection.find(mongodb::bson::doc! {}).await?;
+        let mut users = Vec::new();
+        while cursor.advance().await? {
+            users.push(mongodb::bson::from_document::<Self>(
+                cursor.deserialize_current()?,
+            )?);
+        }
+        users.sort_by(|a, b| a.username.cmp(&b.username));
+        Ok(users)
+    }
+
+    /// Сбрасывает пароль существующего пользователя.
+    pub async fn set_password(db: &Database, username: &str, password: &str) -> anyhow::Result<()> {
+        let password_hash = Argon2::default()
+            .hash_password(password.as_bytes())
+            .map_err(|e| anyhow::anyhow!("Failed to hash password: {e}"))?
+            .to_string();
+        let result = crate::db::users_collection(db)
+            .update_one(
+                mongodb::bson::doc! { "_id": username },
+                mongodb::bson::doc! { "$set": { "password_hash": password_hash } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            anyhow::bail!("User '{username}' not found");
+        }
+        Ok(())
+    }
+
+    /// Назначает или снимает флаг администратора.
+    pub async fn set_admin(db: &Database, username: &str, is_admin: bool) -> anyhow::Result<()> {
+        let result = crate::db::users_collection(db)
+            .update_one(
+                mongodb::bson::doc! { "_id": username },
+                mongodb::bson::doc! { "$set": { "is_admin": is_admin } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            anyhow::bail!("User '{username}' not found");
+        }
+        Ok(())
+    }
+
+    /// Добавляет публичный SSH-ключ пользователю.
+    pub async fn add_public_key(
+        db: &Database,
+        username: &str,
+        public_key: &str,
+    ) -> anyhow::Result<()> {
+        let result = crate::db::users_collection(db)
+            .update_one(
+                mongodb::bson::doc! { "_id": username },
+                mongodb::bson::doc! { "$addToSet": { "public_keys": public_key } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            anyhow::bail!("User '{username}' not found");
+        }
+        Ok(())
+    }
+
+    /// Удаляет публичный SSH-ключ пользователя.
+    pub async fn remove_public_key(
+        db: &Database,
+        username: &str,
+        public_key: &str,
+    ) -> anyhow::Result<()> {
+        let result = crate::db::users_collection(db)
+            .update_one(
+                mongodb::bson::doc! { "_id": username },
+                mongodb::bson::doc! { "$pull": { "public_keys": public_key } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            anyhow::bail!("User '{username}' not found");
+        }
+        Ok(())
+    }
+
+    /// Проверяет, является ли пользователь администратором.
+    pub async fn is_admin_user(db: &Database, username: &str) -> bool {
+        matches!(
+            Self::load(db, username).await,
+            Ok(Some(user)) if user.is_admin
+        )
+    }
+
+    /// Создаёт администратора из `[admin]` в config.toml, если его ещё нет.
+    ///
+    /// Пароль применяется только при создании: смена пароля через веб
+    /// не откатывается при следующем запуске.
+    pub async fn ensure_admin(config: &crate::config::AdminConfig) -> anyhow::Result<()> {
+        if config.username.is_empty() || config.password.is_empty() {
+            return Ok(());
+        }
+        if !crate::validate::is_valid_username(&config.username) {
+            anyhow::bail!(
+                "Invalid [admin] username '{}': expected 1-64 chars of letters, digits, '-', '_' or '.'",
+                config.username
+            );
+        }
+
+        let db = crate::db::get();
+        if let Some(user) = Self::load(&db, &config.username).await? {
+            if !user.is_admin {
+                Self::set_admin(&db, &config.username, true).await?;
+                info!(
+                    "Granted administrator rights to existing user '{}'",
+                    config.username
+                );
+            }
+        } else {
+            Self::create_with_role(&db, &config.username, &config.password, true).await?;
+            info!("Created admin account '{}' from config", config.username);
+        }
+        Ok(())
     }
 
     /// Однократно импортирует пользователей из старых JSON-файлов в MongoDB.
@@ -344,6 +477,7 @@ mod tests {
                 .unwrap()
                 .to_string(),
             public_keys: Vec::new(),
+            is_admin: false,
         };
         assert!(User::verify_password(Some(&user), "correct-password"));
         assert!(!User::verify_password(Some(&user), "wrong-password"));

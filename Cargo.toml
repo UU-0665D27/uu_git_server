@@ -11,7 +11,8 @@ async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["macros", "multipart"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
-gix = "0.91.0"
+# blocking-http-transport-curl — нативный fetch для pull-зеркал (системный libcurl).
+gix = { version = "0.91.0", features = ["blocking-network-client", "blocking-http-transport-curl"] }
 # `generate` включает `gix_pack::data::output` — генерацию паков для нативного upload-pack.
 gix-pack = { version = "0.78.0", default-features = false, features = ["generate"] }
 gix-object = "0.67.0"

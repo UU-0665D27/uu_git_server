@@ -6,15 +6,17 @@ use crate::{
     auth::User,
     config::Config,
     git::create_bare_repo::create_bare_repo,
-    repo_meta::{RepositoryMetadata, RepositoryMetadataManager, Visibility},
+    mirror,
+    repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
         repos::{BlobContent, RepoInfo, TreeError, blob_view, format_size, scan_repos, tree_view},
         session_store::MongoSessionStore,
         templates::{
-            BlobTemplate, Breadcrumb, DashboardTemplate, ErrorTemplate, FileEntryView,
-            LoginTemplate, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
-            SettingsTemplate, format_updated_label,
+            AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb,
+            DashboardTemplate, ErrorTemplate, FileEntryView, LoginTemplate, MirrorView,
+            RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+            format_updated_label,
         },
     },
 };
@@ -29,7 +31,6 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tower_sessions::{Expiry, Session, SessionManagerLayer, cookie::time::Duration};
@@ -50,6 +51,26 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/register", get(register_form).post(register_submit))
         .route("/logout", post(logout))
         .route("/repos", post(create_repo))
+        .route("/admin", get(admin_page))
+        .route("/admin/users", post(admin_create_user))
+        .route(
+            "/admin/users/{username}/password",
+            post(admin_reset_password),
+        )
+        .route("/admin/users/{username}/admin", post(admin_toggle_admin))
+        .route("/admin/users/{username}/keys", post(admin_add_key))
+        .route(
+            "/admin/users/{username}/keys/delete",
+            post(admin_remove_key),
+        )
+        .route(
+            "/admin/repos/{owner}/{repo}/delete",
+            post(admin_delete_repo),
+        )
+        .route(
+            "/admin/repos/{owner}/{repo}/mirror/sync",
+            post(admin_sync_mirror),
+        )
         .route("/repo/{owner}/{repo}", get(repo_view))
         .route("/repo/{owner}/{repo}/tree/{*path}", get(repo_tree))
         .route("/repo/{owner}/{repo}/blob/{*path}", get(repo_blob))
@@ -57,6 +78,22 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route(
             "/repo/{owner}/{repo}/settings/visibility",
             post(update_repo_visibility_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/mirror",
+            post(update_mirror_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/mirror/delete",
+            post(delete_mirror_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/mirror/sync",
+            post(sync_mirror_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/delete",
+            post(delete_repo_form),
         )
         .route(
             "/api/repo/{owner}/{repo}/visibility",
@@ -272,6 +309,10 @@ async fn render_dashboard(
     error: Option<String>,
 ) -> Response {
     let all = scan_repos(&config.general.repos_base);
+    let admin = match &username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -294,6 +335,14 @@ async fn render_dashboard(
         };
 
         let access = match &username {
+            Some(user) if admin => {
+                let ssh_user = if metadata.visibility == Visibility::Private {
+                    user.as_str()
+                } else {
+                    "public"
+                };
+                Some((info.owner == *user, ssh_user))
+            }
             Some(user) => {
                 if info.owner == *user {
                     Some((true, user.as_str()))
@@ -342,6 +391,7 @@ async fn render_dashboard(
         DashboardTemplate {
             user: username.clone(),
             avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: admin,
             repos,
             languages: languages.into_iter().collect(),
             error,
@@ -349,6 +399,11 @@ async fn render_dashboard(
         .render_or_500(),
     )
     .into_response()
+}
+
+/// Проверяет, является ли пользователь администратором.
+async fn is_admin(username: &str) -> bool {
+    User::is_admin_user(&crate::db::get(), username).await
 }
 
 fn avatar_initial(username: Option<&str>) -> String {
@@ -494,7 +549,6 @@ async fn render_repo_view(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let default_branch = read_default_branch(&repo_path);
     let view = match tree_view(&repo_path, &components) {
         Ok(view) => view,
         Err(TreeError::NoHead | TreeError::NotFound | TreeError::NotFile) => {
@@ -518,7 +572,12 @@ async fn render_repo_view(
     };
 
     let is_owner = username.as_deref().is_some_and(|user| user == owner);
+    let admin = match &username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
     let is_private = metadata.visibility == Visibility::Private;
+    let default_branch = view.branch.clone();
     let ssh_user = if is_private {
         username.as_deref().unwrap_or("public")
     } else {
@@ -561,6 +620,7 @@ async fn render_repo_view(
         RepoViewTemplate {
             user: username.clone(),
             avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: admin,
             owner: owner.to_string(),
             repo: repo.to_string(),
             is_private,
@@ -596,7 +656,6 @@ async fn render_repo_blob(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let default_branch = read_default_branch(&repo_path);
     let view = match blob_view(&repo_path, &components) {
         Ok(view) => view,
         Err(
@@ -640,7 +699,12 @@ async fn render_repo_blob(
     };
 
     let is_owner = username.as_deref().is_some_and(|user| user == owner);
+    let admin = match &username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
     let is_private = metadata.visibility == Visibility::Private;
+    let default_branch = view.branch.clone();
     let ssh_user = if is_private {
         username.as_deref().unwrap_or("public")
     } else {
@@ -655,6 +719,7 @@ async fn render_repo_blob(
         BlobTemplate {
             user: username.clone(),
             avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: admin,
             owner: owner.to_string(),
             repo: repo.to_string(),
             is_private,
@@ -753,10 +818,15 @@ async fn ensure_read_access(
     match metadata_mgr.get_metadata(owner, repo).await {
         Ok(metadata) => {
             if RepositoryMetadataManager::metadata_allows(&metadata, owner, username) {
-                Ok(metadata)
-            } else {
-                Err(render_repo_not_found())
+                return Ok(metadata);
             }
+            // Администратор видит все репозитории.
+            if let Some(user) = username
+                && is_admin(user).await
+            {
+                return Ok(metadata);
+            }
+            Err(render_repo_not_found())
         }
         Err(e) => {
             warn!("Failed to check read access for {owner}/{repo}: {e}");
@@ -771,18 +841,42 @@ async fn ensure_read_access(
 
 // -------------------- Страница настроек репозитория --------------------
 
-// TODO: добавить переименование репозитория, управление коллабораторами
-// через HTML-формы и удаление репозитория.
-// Сейчас со страницы настроек реализовано только переключение видимости.
+// TODO: добавить переименование репозитория и управление коллабораторами
+// через HTML-формы.
+// Сейчас со страницы настроек работают видимость, зеркало и удаление.
 
 #[derive(Deserialize, Default)]
 struct SettingsQuery {
     saved: Option<String>,
+    err: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct VisibilityForm {
     visibility: String,
+}
+
+#[derive(Deserialize)]
+struct MirrorForm {
+    url: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    interval_minutes: Option<String>,
+    #[serde(default)]
+    enabled: Option<String>,
+}
+
+fn settings_message(saved: Option<&str>) -> Option<String> {
+    match saved {
+        Some("visibility") => Some("Видимость репозитория обновлена".to_string()),
+        Some("mirror") => Some("Настройки зеркала сохранены".to_string()),
+        Some("mirror-deleted") => Some("Зеркало отключено".to_string()),
+        Some("mirror-synced") => Some("Синхронизация завершена".to_string()),
+        _ => None,
+    }
 }
 
 async fn repo_settings(
@@ -810,17 +904,27 @@ async fn repo_settings(
 
     let is_private = metadata.visibility == Visibility::Private;
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
-    let default_branch = read_default_branch(&repo_path);
+    let default_branch = crate::git::default_branch::name(&repo_path);
     let path = format!("{owner}/{repo}");
     let ssh_user = if is_private {
         username.as_str()
     } else {
         "public"
     };
-    let message = match query.saved.as_deref() {
-        Some("visibility") => Some("Видимость репозитория обновлена".to_string()),
-        _ => None,
-    };
+    let now_ts = now_unix();
+    let mirror_view = metadata.mirror.as_ref().map(|mirror| MirrorView {
+        url: mirror.url.clone(),
+        username: mirror.username.clone(),
+        enabled: mirror.enabled,
+        interval_minutes: mirror.interval_minutes,
+        last_sync_label: mirror
+            .last_sync_at
+            .map(|ts| format_updated_label(ts, now_ts)),
+        last_result: mirror.last_result.clone(),
+        last_error: mirror.last_error.clone(),
+    });
+    let message = settings_message(query.saved.as_deref());
+    let error = query.err.filter(|message| !message.is_empty());
     let http_url = format!("http://{}:{}/{path}", config.http.host, config.http.port);
     let ssh_url = format!(
         "ssh://{ssh_user}@{}:{}/{path}",
@@ -830,6 +934,7 @@ async fn repo_settings(
     Html(
         SettingsTemplate {
             avatar_initial: avatar_initial(Some(&username)),
+            is_admin: is_admin(&username).await,
             user: username,
             owner,
             repo,
@@ -839,10 +944,35 @@ async fn repo_settings(
             http_url,
             ssh_url,
             message,
+            error,
+            mirror: mirror_view,
+            global_mirror_interval: config.mirror.interval_minutes,
         }
         .render_or_500(),
     )
     .into_response()
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Собирает URL страницы настроек с сообщением или ошибкой.
+fn settings_redirect(owner: &str, repo: &str, saved: Option<&str>, err: Option<&str>) -> Response {
+    let mut url = format!("/repo/{owner}/{repo}/settings");
+    if let Some(saved) = saved {
+        url.push_str("?saved=");
+        url.push_str(&utf8_percent_encode(saved, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
 }
 
 async fn update_repo_visibility_form(
@@ -879,11 +1009,184 @@ async fn update_repo_visibility_form(
     }
 }
 
-fn read_default_branch(repo_path: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(repo_path.join("HEAD")).ok()?;
-    head.trim()
-        .strip_prefix("ref: refs/heads/")
-        .map(ToOwned::to_owned)
+// -------------------- Зеркало репозитория --------------------
+
+/// Разбирает необязательный интервал из HTML-формы (пусто — глобальный).
+fn parse_mirror_interval(raw: Option<&str>) -> Result<Option<u64>, &'static str> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let minutes = raw
+        .parse::<u64>()
+        .map_err(|_| "Интервал должен быть целым числом минут")?;
+    if minutes == 0 {
+        return Err("Интервал должен быть больше нуля");
+    }
+    Ok(Some(minutes))
+}
+
+async fn update_mirror_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<MirrorForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+
+    let url = form.url.trim().to_string();
+    if url.is_empty() {
+        return settings_redirect(&owner, &repo, None, Some("URL upstream обязателен"));
+    }
+    if url.chars().any(char::is_whitespace) {
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("URL не должен содержать пробелов"),
+        );
+    }
+    if let Err(e) = gix::url::parse(url.as_str()) {
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some(&format!("Не удалось разобрать URL: {e}")),
+        );
+    }
+    let interval_minutes = match parse_mirror_interval(form.interval_minutes.as_deref()) {
+        Ok(interval) => interval,
+        Err(message) => return settings_redirect(&owner, &repo, None, Some(message)),
+    };
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let existing = match metadata_mgr.get_metadata(&owner, &repo).await {
+        Ok(metadata) => metadata.mirror,
+        Err(e) => {
+            warn!("Failed to load metadata for {owner}/{repo}: {e}");
+            return settings_redirect(&owner, &repo, None, Some("Не удалось загрузить метаданные"));
+        }
+    };
+
+    // Пустое поле пароля означает «оставить прежний», чтобы не переписывать его каждый раз.
+    let password = if form.password.is_empty() {
+        existing
+            .as_ref()
+            .map_or_else(String::new, |mirror| mirror.password.clone())
+    } else {
+        form.password.clone()
+    };
+
+    let mirror = MirrorConfig {
+        url,
+        username: form.username.trim().to_string(),
+        password,
+        enabled: form.enabled.is_some(),
+        interval_minutes,
+        last_sync_at: existing.as_ref().and_then(|mirror| mirror.last_sync_at),
+        last_result: existing
+            .as_ref()
+            .and_then(|mirror| mirror.last_result.clone()),
+        last_error: existing
+            .as_ref()
+            .and_then(|mirror| mirror.last_error.clone()),
+    };
+
+    match metadata_mgr.set_mirror(&owner, &repo, &mirror).await {
+        Ok(()) => settings_redirect(&owner, &repo, Some("mirror"), None),
+        Err(e) => {
+            warn!("Failed to save mirror for {owner}/{repo}: {e}");
+            settings_redirect(
+                &owner,
+                &repo,
+                None,
+                Some("Не удалось сохранить настройки зеркала"),
+            )
+        }
+    }
+}
+
+async fn delete_mirror_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr.remove_mirror(&owner, &repo).await {
+        Ok(()) => settings_redirect(&owner, &repo, Some("mirror-deleted"), None),
+        Err(e) => {
+            warn!("Failed to remove mirror for {owner}/{repo}: {e}");
+            settings_redirect(&owner, &repo, None, Some("Не удалось отключить зеркало"))
+        }
+    }
+}
+
+async fn sync_mirror_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+
+    match mirror::sync_now(&config.general.repos_base, &owner, &repo).await {
+        Ok(_) => settings_redirect(&owner, &repo, Some("mirror-synced"), None),
+        Err(e) => settings_redirect(&owner, &repo, None, Some(&format!("{e:#}"))),
+    }
+}
+
+// -------------------- Удаление репозитория --------------------
+
+async fn delete_repo_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<DeleteRepoForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+    if form.confirm.trim() != format!("{owner}/{repo}") {
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Для удаления введите полное имя репозитория"),
+        );
+    }
+
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    if !repo_path.is_dir() {
+        return render_repo_not_found();
+    }
+
+    if let Err(e) = std::fs::remove_dir_all(&repo_path) {
+        warn!("Failed to delete repository {owner}/{repo}: {e}");
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Не удалось удалить каталог репозитория"),
+        );
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    if let Err(e) = metadata_mgr.delete_metadata(&owner, &repo).await {
+        warn!("Failed to delete metadata for {owner}/{repo}: {e}");
+    }
+
+    Redirect::to("/").into_response()
+}
+
+#[derive(Deserialize)]
+struct DeleteRepoForm {
+    confirm: String,
 }
 
 fn render_error_page(status: StatusCode, title: &str, message: &str) -> Response {
@@ -973,6 +1276,10 @@ async fn check_repo_manage_access(
         return Err(ManageAccessError::NotFound);
     }
     if username == owner {
+        return Ok(());
+    }
+    // Администратор управляет любым репозиторием.
+    if is_admin(username).await {
         return Ok(());
     }
 
@@ -1113,6 +1420,327 @@ async fn remove_collaborator(
             false,
             format!("Failed to remove collaborator: {e}"),
         ),
+    }
+}
+
+// -------------------- Админ-панель --------------------
+
+#[derive(Deserialize, Default)]
+struct AdminQuery {
+    msg: Option<String>,
+    err: Option<String>,
+}
+
+async fn require_admin(username: &str) -> Result<(), Response> {
+    if is_admin(username).await {
+        Ok(())
+    } else {
+        Err(render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "Administrator rights required",
+        ))
+    }
+}
+
+/// Редирект на /admin с сообщением или ошибкой в query-параметре.
+fn admin_redirect(msg: Option<&str>, err: Option<&str>) -> Response {
+    let mut url = String::from("/admin");
+    if let Some(msg) = msg {
+        url.push_str("?msg=");
+        url.push_str(&utf8_percent_encode(msg, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+async fn admin_page(
+    AuthUser(username): AuthUser,
+    State(config): State<Config>,
+    Query(query): Query<AdminQuery>,
+) -> Response {
+    if let Err(response) = require_admin(&username).await {
+        return response;
+    }
+
+    let db = crate::db::get();
+    let users = match User::list_all(&db).await {
+        Ok(users) => users,
+        Err(e) => {
+            warn!("Failed to list users: {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить список пользователей",
+            );
+        }
+    };
+
+    let metadata_mgr = RepositoryMetadataManager::new(db.clone());
+    let now_ts = now_unix();
+    let mut repos = Vec::new();
+    for info in scan_repos(&config.general.repos_base) {
+        let metadata = match metadata_mgr.get_metadata(&info.owner, &info.repo).await {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                warn!(
+                    "Failed to load metadata for {}/{}: {e}",
+                    info.owner, info.repo
+                );
+                continue;
+            }
+        };
+        let mirror = metadata.mirror.as_ref();
+        repos.push(AdminRepoView {
+            owner: info.owner.clone(),
+            repo: info.repo.clone(),
+            path: format!("{}/{}", info.owner, info.repo),
+            is_private: metadata.visibility == Visibility::Private,
+            has_mirror: mirror.is_some(),
+            mirror_enabled: mirror.is_some_and(|mirror| mirror.enabled),
+            mirror_url: mirror.map(|mirror| mirror.url.clone()),
+            mirror_interval: mirror.and_then(|mirror| mirror.interval_minutes),
+            mirror_last_sync: mirror
+                .and_then(|mirror| mirror.last_sync_at)
+                .map(|ts| format_updated_label(ts, now_ts)),
+            mirror_result: mirror.and_then(|mirror| mirror.last_result.clone()),
+            mirror_error: mirror.and_then(|mirror| mirror.last_error.clone()),
+        });
+    }
+    repos.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let users = users
+        .into_iter()
+        .map(|user| AdminUserView {
+            is_self: user.username == username,
+            username: user.username,
+            is_admin: user.is_admin,
+            public_keys: user.public_keys,
+        })
+        .collect();
+
+    Html(
+        AdminTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(Some(&username)),
+            users,
+            repos,
+            mirror_interval: config.mirror.interval_minutes,
+            message: query.msg.filter(|message| !message.is_empty()),
+            error: query.err.filter(|error| !error.is_empty()),
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateUserForm {
+    username: String,
+    password: String,
+    #[serde(default)]
+    admin: Option<String>,
+}
+
+async fn admin_create_user(
+    AuthUser(admin): AuthUser,
+    Form(form): Form<CreateUserForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    let username = form.username.trim();
+    if let Err(message) = validate_username(username) {
+        return admin_redirect(None, Some(message));
+    }
+    if form.password.len() < 8 {
+        return admin_redirect(None, Some("Пароль должен быть не короче 8 символов"));
+    }
+
+    let db = crate::db::get();
+    match User::load(&db, username).await {
+        Ok(Some(_)) => {
+            return admin_redirect(None, Some("Пользователь с таким логином уже существует"));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            warn!("Failed to check user '{username}': {e}");
+            return admin_redirect(None, Some("Не удалось проверить пользователя"));
+        }
+    }
+
+    match User::create_with_role(&db, username, &form.password, form.admin.is_some()).await {
+        Ok(_) => admin_redirect(Some(&format!("Пользователь {username} создан")), None),
+        Err(e) => {
+            warn!("Failed to create user '{username}': {e}");
+            admin_redirect(None, Some("Не удалось создать пользователя"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    password: String,
+}
+
+async fn admin_reset_password(
+    AuthUser(admin): AuthUser,
+    AxumPath(username): AxumPath<String>,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    if form.password.len() < 8 {
+        return admin_redirect(None, Some("Пароль должен быть не короче 8 символов"));
+    }
+
+    match User::set_password(&crate::db::get(), &username, &form.password).await {
+        Ok(()) => admin_redirect(
+            Some(&format!("Пароль пользователя {username} обновлён")),
+            None,
+        ),
+        Err(e) => {
+            warn!("Failed to reset password for '{username}': {e}");
+            admin_redirect(None, Some("Не удалось обновить пароль"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleAdminForm {
+    admin: String,
+}
+
+async fn admin_toggle_admin(
+    AuthUser(admin): AuthUser,
+    AxumPath(username): AxumPath<String>,
+    Form(form): Form<ToggleAdminForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    let grant = form.admin == "on";
+    if !grant && username == admin {
+        return admin_redirect(None, Some("Нельзя снять права администратора с себя"));
+    }
+
+    match User::set_admin(&crate::db::get(), &username, grant).await {
+        Ok(()) => {
+            let action = if grant {
+                "назначен"
+            } else {
+                "снят"
+            };
+            admin_redirect(
+                Some(&format!("Пользователь {username} {action} администратором")),
+                None,
+            )
+        }
+        Err(e) => {
+            warn!("Failed to set admin flag for '{username}': {e}");
+            admin_redirect(None, Some("Не удалось изменить права пользователя"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PublicKeyForm {
+    public_key: String,
+}
+
+async fn admin_add_key(
+    AuthUser(admin): AuthUser,
+    AxumPath(username): AxumPath<String>,
+    Form(form): Form<PublicKeyForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    let public_key = match russh::keys::PublicKey::from_openssh(form.public_key.trim()) {
+        Ok(key) => key,
+        Err(e) => return admin_redirect(None, Some(&format!("Неверный SSH-ключ: {e}"))),
+    };
+    let Some(public_key) = public_key.to_openssh().ok() else {
+        return admin_redirect(None, Some("Не удалось преобразовать SSH-ключ"));
+    };
+
+    match User::add_public_key(&crate::db::get(), &username, &public_key).await {
+        Ok(()) => admin_redirect(
+            Some(&format!("Ключ добавлен пользователю {username}")),
+            None,
+        ),
+        Err(e) => {
+            warn!("Failed to add SSH key for '{username}': {e}");
+            admin_redirect(None, Some("Не удалось добавить SSH-ключ"))
+        }
+    }
+}
+
+async fn admin_remove_key(
+    AuthUser(admin): AuthUser,
+    AxumPath(username): AxumPath<String>,
+    Form(form): Form<PublicKeyForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+
+    match User::remove_public_key(&crate::db::get(), &username, form.public_key.trim()).await {
+        Ok(()) => admin_redirect(
+            Some(&format!("Ключ удалён у пользователя {username}")),
+            None,
+        ),
+        Err(e) => {
+            warn!("Failed to remove SSH key for '{username}': {e}");
+            admin_redirect(None, Some("Не удалось удалить SSH-ключ"))
+        }
+    }
+}
+
+async fn admin_delete_repo(
+    AuthUser(admin): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    if !repo_exists(&config, &owner, &repo) {
+        return admin_redirect(None, Some("Репозиторий не найден"));
+    }
+
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    if let Err(e) = std::fs::remove_dir_all(&repo_path) {
+        warn!("Failed to delete repository {owner}/{repo}: {e}");
+        return admin_redirect(None, Some("Не удалось удалить каталог репозитория"));
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    if let Err(e) = metadata_mgr.delete_metadata(&owner, &repo).await {
+        warn!("Failed to delete metadata for {owner}/{repo}: {e}");
+    }
+    admin_redirect(Some(&format!("Репозиторий {owner}/{repo} удалён")), None)
+}
+
+async fn admin_sync_mirror(
+    AuthUser(admin): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+
+    match mirror::sync_now(&config.general.repos_base, &owner, &repo).await {
+        Ok(_) => admin_redirect(
+            Some(&format!("Зеркало {owner}/{repo} синхронизировано")),
+            None,
+        ),
+        Err(e) => admin_redirect(None, Some(&format!("{e:#}"))),
     }
 }
 

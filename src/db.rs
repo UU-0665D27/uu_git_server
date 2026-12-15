@@ -48,7 +48,9 @@ pub async fn connect(config: &Config) -> anyhow::Result<Database> {
 
 /// Возвращает инициализированную базу MongoDB.
 pub fn get() -> Database {
-    DB.get().expect("MongoDB database is not initialized").clone()
+    DB.get()
+        .expect("MongoDB database is not initialized")
+        .clone()
 }
 
 #[must_use]

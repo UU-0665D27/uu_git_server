@@ -6,6 +6,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod git;
+pub mod mirror;
 pub mod repo_meta;
 pub mod sec;
 pub mod ssh;
