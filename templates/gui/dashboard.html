@@ -116,7 +116,7 @@
             </div>
             <div class="repo-meta">
               {% for lang in r.languages %}
-                <span class="lang"><span class="lang-dot" data-lang="{{ lang }}"></span>{{ lang }}</span>
+                <span class="lang"><span class="lang-dot" data-lang="{{ lang.name }}"></span>{{ lang.name }} <span class="lang-percent">{{ lang.percent }}%</span></span>
               {% endfor %}
               <span>{{ r.updated_label }}</span>
             </div>

@@ -14,9 +14,9 @@ use crate::{
         session_store::MongoSessionStore,
         templates::{
             AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb,
-            DashboardTemplate, ErrorTemplate, FileEntryView, LoginTemplate, MirrorView,
-            RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
-            format_updated_label,
+            DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView, LoginTemplate,
+            MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
+            SettingsTemplate, format_updated_label,
         },
     },
 };
@@ -374,7 +374,7 @@ async fn render_dashboard(
             continue;
         };
         for language in &info.languages {
-            languages.insert((*language).to_string());
+            languages.insert(language.name.to_string());
         }
         repos.push(build_repo_entry(
             &info, &metadata, is_owner, ssh_user, config, now_ts,
@@ -431,8 +431,20 @@ fn build_repo_entry(
         path,
         is_private: metadata.visibility == Visibility::Private,
         is_owner,
-        languages: info.languages.iter().map(|l| (*l).to_string()).collect(),
-        languages_csv: info.languages.join(","),
+        languages: info
+            .languages
+            .iter()
+            .map(|language| LanguageView {
+                name: language.name.to_string(),
+                percent: language.percent,
+            })
+            .collect(),
+        languages_csv: info
+            .languages
+            .iter()
+            .map(|language| language.name)
+            .collect::<Vec<_>>()
+            .join(","),
         updated_label: format_updated_label(info.updated_ts, now_ts),
         updated_ts: info.updated_ts,
     }

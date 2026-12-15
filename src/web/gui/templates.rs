@@ -19,6 +19,13 @@ pub struct ErrorTemplate {
     pub message: String,
 }
 
+/// Язык в карточке репозитория: название и доля в процентах.
+#[derive(Clone)]
+pub struct LanguageView {
+    pub name: String,
+    pub percent: u8,
+}
+
 #[derive(Clone)]
 pub struct RepoEntry {
     pub path: String,
@@ -26,7 +33,7 @@ pub struct RepoEntry {
     pub ssh_url: String,
     pub is_private: bool,
     pub is_owner: bool,
-    pub languages: Vec<String>,
+    pub languages: Vec<LanguageView>,
     pub languages_csv: String,
     pub updated_label: String,
     pub updated_ts: i64,
@@ -216,7 +223,10 @@ mod tests {
             ssh_url: path.to_string(),
             is_private: false,
             is_owner: true,
-            languages: vec![path.to_string()],
+            languages: vec![LanguageView {
+                name: path.to_string(),
+                percent: 100,
+            }],
             languages_csv: path.to_string(),
             updated_label: path.to_string(),
             updated_ts: 0,

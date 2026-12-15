@@ -5,16 +5,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
+/// Доля языка среди файлов репозитория.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanguageShare {
+    pub name: &'static str,
+    /// Округлённый процент от общего числа распознанных файлов (1..=100).
+    pub percent: u8,
+}
+
 /// Информация о найденном bare-репозитории для дашборда.
 #[derive(Debug, Clone)]
 pub struct RepoInfo {
     pub owner: String,
     pub repo: String,
     pub updated_ts: i64,
-    pub languages: Vec<&'static str>,
+    pub languages: Vec<LanguageShare>,
 }
 
-type CachedLanguages = (String, Vec<&'static str>);
+type CachedLanguages = (String, Vec<LanguageShare>);
 
 /// Кэш языков по пути репозитория и id его `HEAD`-дерева.
 /// Сканирование дерева больших репозиториев (например, systemd) заметно дороже
@@ -73,7 +81,7 @@ fn file_mtime_ts(path: &Path) -> i64 {
         })
 }
 
-fn inspect_repo(path: &Path, fallback_ts: i64) -> (i64, Vec<&'static str>) {
+fn inspect_repo(path: &Path, fallback_ts: i64) -> (i64, Vec<LanguageShare>) {
     let Ok(repo) = gix::open(path) else {
         return (fallback_ts, Vec::new());
     };
@@ -155,7 +163,7 @@ impl gix::traverse::tree::Visit for LanguageCounter {
     }
 }
 
-fn detect_languages(tree: &gix::Tree<'_>) -> Vec<&'static str> {
+fn detect_languages(tree: &gix::Tree<'_>) -> Vec<LanguageShare> {
     let mut counter = LanguageCounter::default();
     if tree.traverse().breadthfirst(&mut counter).is_err() {
         return Vec::new();
@@ -183,8 +191,9 @@ fn add_language(counts: &mut BTreeMap<&'static str, usize>, headers: &mut usize,
 }
 
 /// Оставляет только значимые языки: не меньше [`MIN_LANGUAGE_SHARE_PERCENT`]
-/// процентов файлов. Если таких нет, возвращает самый частый язык.
-fn rank_languages(mut counts: BTreeMap<&'static str, usize>, headers: usize) -> Vec<&'static str> {
+/// процентов файлов, и считает их долю. Если таких нет, возвращает самый
+/// частый язык. Сортировка — по убыванию доли.
+fn rank_languages(mut counts: BTreeMap<&'static str, usize>, headers: usize) -> Vec<LanguageShare> {
     if headers > 0 {
         let target = if counts.contains_key("C++") {
             "C++"
@@ -202,16 +211,21 @@ fn rank_languages(mut counts: BTreeMap<&'static str, usize>, headers: usize) -> 
     let mut ranked: Vec<(&'static str, usize)> = counts.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-    let mut languages: Vec<&'static str> = ranked
+    let to_share = |(name, count): &(&'static str, usize)| LanguageShare {
+        name,
+        percent: u8::try_from((count * 100 + total / 2) / total).unwrap_or(100),
+    };
+
+    let mut languages: Vec<LanguageShare> = ranked
         .iter()
         .filter(|(_, count)| *count * 100 >= total * MIN_LANGUAGE_SHARE_PERCENT)
-        .map(|(language, _)| *language)
+        .map(to_share)
         .collect();
 
     if languages.is_empty()
-        && let Some((language, _)) = ranked.first()
+        && let Some(top) = ranked.first()
     {
-        languages.push(language);
+        languages.push(to_share(top));
     }
     languages
 }
@@ -295,7 +309,7 @@ pub fn language_for_filename(name: &str) -> Option<&'static str> {
 #[must_use]
 pub fn detect_languages_from_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
-) -> Vec<&'static str> {
+) -> Vec<LanguageShare> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut headers = 0;
     for name in names {
@@ -562,7 +576,23 @@ mod tests {
             "script.py",
             "README.md",
         ]);
-        assert_eq!(languages, vec!["Rust", "C", "Python"]);
+        assert_eq!(
+            languages,
+            vec![
+                LanguageShare {
+                    name: "Rust",
+                    percent: 60
+                },
+                LanguageShare {
+                    name: "C",
+                    percent: 20
+                },
+                LanguageShare {
+                    name: "Python",
+                    percent: 20
+                },
+            ]
+        );
     }
 
     #[test]
@@ -577,13 +607,25 @@ mod tests {
         names.push("Dockerfile".to_string());
 
         let languages = detect_languages_from_names(names.iter().map(String::as_str));
-        assert_eq!(languages, vec!["C++"]);
+        assert_eq!(
+            languages,
+            vec![LanguageShare {
+                name: "C++",
+                percent: 98
+            }]
+        );
     }
 
     #[test]
     fn c_headers_follow_c_when_there_is_no_cpp() {
         let languages = detect_languages_from_names(["src/main.c", "src/util.c", "src/util.h"]);
-        assert_eq!(languages, vec!["C"]);
+        assert_eq!(
+            languages,
+            vec![LanguageShare {
+                name: "C",
+                percent: 100
+            }]
+        );
     }
 
     #[test]
@@ -594,7 +636,19 @@ mod tests {
         names.push("src/legacy2.c".to_string());
 
         let languages = detect_languages_from_names(names.iter().map(String::as_str));
-        assert_eq!(languages, vec!["C++", "C"]);
+        assert_eq!(
+            languages,
+            vec![
+                LanguageShare {
+                    name: "C++",
+                    percent: 91
+                },
+                LanguageShare {
+                    name: "C",
+                    percent: 9
+                },
+            ]
+        );
     }
 
     #[test]
@@ -602,8 +656,9 @@ mod tests {
         let languages = detect_languages_from_names([
             "main.c", "main.cpp", "main.go", "main.rs", "setup.py", "tool.ts", "tool.js",
         ]);
+        let names: Vec<&str> = languages.iter().map(|language| language.name).collect();
         assert_eq!(
-            languages,
+            names,
             vec![
                 "C",
                 "C++",

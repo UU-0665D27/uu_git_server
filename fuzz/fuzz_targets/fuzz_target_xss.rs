@@ -4,8 +4,8 @@ use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
 use uu_git_server::web::gui::templates::{
     AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, DashboardTemplate,
-    ErrorTemplate, FileEntryView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500,
-    RepoEntry, RepoViewTemplate, SettingsTemplate,
+    ErrorTemplate, FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate,
+    RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -102,7 +102,10 @@ fuzz_target!(|data: &[u8]| {
         ssh_url: raw.clone(),
         is_private: false,
         is_owner: true,
-        languages: vec![raw.clone()],
+        languages: vec![LanguageView {
+            name: raw.clone(),
+            percent: 100,
+        }],
         languages_csv: raw.clone(),
         updated_label: raw.clone(),
         updated_ts: 0,
