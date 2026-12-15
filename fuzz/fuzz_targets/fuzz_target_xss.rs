@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use uu_git_server::web::gui::templates::{
     AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, DashboardTemplate,
     ErrorTemplate, FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate,
-    RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+    RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate, UserSettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -241,4 +241,16 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&admin, &raw, &escaped, "admin page");
+
+    // Личные настройки: логин, ключи, сообщения.
+    let user_settings = UserSettingsTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        public_keys: vec![raw.clone()],
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&user_settings, &raw, &escaped, "user settings page");
 });

@@ -16,7 +16,7 @@ use crate::{
             AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb,
             DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView, LoginTemplate,
             MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
-            SettingsTemplate, format_updated_label,
+            SettingsTemplate, UserSettingsTemplate, format_updated_label,
         },
     },
 };
@@ -51,6 +51,10 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/register", get(register_form).post(register_submit))
         .route("/logout", post(logout))
         .route("/repos", post(create_repo))
+        .route("/settings", get(user_settings_page))
+        .route("/settings/password", post(user_change_password))
+        .route("/settings/keys", post(user_add_key))
+        .route("/settings/keys/delete", post(user_remove_key))
         .route("/admin", get(admin_page))
         .route("/admin/users", post(admin_create_user))
         .route(
@@ -1432,6 +1436,137 @@ async fn remove_collaborator(
             false,
             format!("Failed to remove collaborator: {e}"),
         ),
+    }
+}
+
+// -------------------- Настройки пользователя --------------------
+
+#[derive(Deserialize, Default)]
+struct UserSettingsQuery {
+    msg: Option<String>,
+    err: Option<String>,
+}
+
+fn user_settings_redirect(msg: Option<&str>, err: Option<&str>) -> Response {
+    let mut url = String::from("/settings");
+    if let Some(msg) = msg {
+        url.push_str("?msg=");
+        url.push_str(&utf8_percent_encode(msg, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+async fn user_settings_page(
+    AuthUser(username): AuthUser,
+    Query(query): Query<UserSettingsQuery>,
+) -> Response {
+    let db = crate::db::get();
+    let user = match User::load(&db, &username).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Пользователь не найден",
+                "User not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load user '{username}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить пользователя",
+            );
+        }
+    };
+
+    Html(
+        UserSettingsTemplate {
+            avatar_initial: avatar_initial(Some(&username)),
+            is_admin: user.is_admin,
+            public_keys: user.public_keys,
+            user: username,
+            message: query.msg.filter(|message| !message.is_empty()),
+            error: query.err.filter(|error| !error.is_empty()),
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordForm {
+    old: String,
+    new: String,
+    confirm: String,
+}
+
+async fn user_change_password(
+    AuthUser(username): AuthUser,
+    Form(form): Form<ChangePasswordForm>,
+) -> Response {
+    let db = crate::db::get();
+    let user = match User::load(&db, &username).await {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            return user_settings_redirect(None, Some("Пользователь не найден"));
+        }
+        Err(e) => {
+            warn!("Failed to load user '{username}': {e}");
+            return user_settings_redirect(None, Some("Не удалось проверить пользователя"));
+        }
+    };
+    if !User::verify_password(Some(&user), &form.old) {
+        return user_settings_redirect(None, Some("Неверный текущий пароль"));
+    }
+    if form.new.len() < 8 {
+        return user_settings_redirect(None, Some("Пароль должен быть не короче 8 символов"));
+    }
+    if form.new != form.confirm {
+        return user_settings_redirect(None, Some("Новый пароль и подтверждение не совпадают"));
+    }
+
+    match User::set_password(&db, &username, &form.new).await {
+        Ok(()) => user_settings_redirect(Some("Пароль обновлён"), None),
+        Err(e) => {
+            warn!("Failed to change password for '{username}': {e}");
+            user_settings_redirect(None, Some("Не удалось обновить пароль"))
+        }
+    }
+}
+
+async fn user_add_key(AuthUser(username): AuthUser, Form(form): Form<PublicKeyForm>) -> Response {
+    let public_key = match russh::keys::PublicKey::from_openssh(form.public_key.trim()) {
+        Ok(key) => key,
+        Err(e) => return user_settings_redirect(None, Some(&format!("Неверный SSH-ключ: {e}"))),
+    };
+    let Some(public_key) = public_key.to_openssh().ok() else {
+        return user_settings_redirect(None, Some("Не удалось преобразовать SSH-ключ"));
+    };
+
+    match User::add_public_key(&crate::db::get(), &username, &public_key).await {
+        Ok(()) => user_settings_redirect(Some("SSH-ключ добавлен"), None),
+        Err(e) => {
+            warn!("Failed to add SSH key for '{username}': {e}");
+            user_settings_redirect(None, Some("Не удалось добавить SSH-ключ"))
+        }
+    }
+}
+
+async fn user_remove_key(
+    AuthUser(username): AuthUser,
+    Form(form): Form<PublicKeyForm>,
+) -> Response {
+    match User::remove_public_key(&crate::db::get(), &username, form.public_key.trim()).await {
+        Ok(()) => user_settings_redirect(Some("SSH-ключ удалён"), None),
+        Err(e) => {
+            warn!("Failed to remove SSH key for '{username}': {e}");
+            user_settings_redirect(None, Some("Не удалось удалить SSH-ключ"))
+        }
     }
 }
 

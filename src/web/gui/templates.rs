@@ -182,6 +182,18 @@ pub struct AdminTemplate {
     pub error: Option<String>,
 }
 
+/// Личная панель настроек пользователя.
+#[derive(Template)]
+#[template(path = "gui/user_settings.html")]
+pub struct UserSettingsTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub public_keys: Vec<String>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Человекочитаемая подпись «обновлён ...» для списка репозиториев.
 #[must_use]
 pub fn format_updated_label(updated_ts: i64, now_ts: i64) -> String {
@@ -514,5 +526,24 @@ mod tests {
         .render_or_500();
         assert!(admin.contains(escaped));
         assert!(!admin.contains(payload));
+    }
+
+    #[test]
+    fn user_settings_template_escapes_user_and_keys() {
+        let payload = r"</code><script>alert(1)</script>";
+        let escaped = "&#60;/code&#62;&#60;script&#62;alert(1)&#60;/script&#62;";
+        let page = UserSettingsTemplate {
+            user: payload.to_string(),
+            avatar_initial: "A".to_string(),
+            is_admin: true,
+            public_keys: vec![payload.to_string()],
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(page.contains(escaped));
+        assert!(!page.contains(payload));
+        assert!(page.contains("action=\"/settings/password\""));
+        assert!(page.contains("action=\"/settings/keys/delete\""));
     }
 }

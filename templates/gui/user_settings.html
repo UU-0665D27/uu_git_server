@@ -1,0 +1,114 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      <a class="top-user" href="/settings" title="Настройки пользователя">
+        <span class="mini-avatar">{{ avatar_initial }}</span>
+        {{ user }}
+      </a>
+      {% if is_admin %}
+        <a class="btn btn-sm" href="/admin">Админка</a>
+      {% endif %}
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sm">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="settings-page">
+  <div class="repo-breadcrumb">
+    <a href="/">Репозитории</a>
+    <span>/</span>
+    <span>Настройки пользователя</span>
+  </div>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
+
+  <div class="settings-layout">
+    <aside class="settings-nav">
+      <a class="settings-nav-item active" href="#profile">Профиль</a>
+      <a class="settings-nav-item" href="#password">Пароль</a>
+      <a class="settings-nav-item" href="#keys">SSH-ключи</a>
+    </aside>
+
+    <main class="settings-main">
+      <h1>Настройки пользователя</h1>
+
+      <section id="profile" class="settings-section">
+        <h2>Профиль</h2>
+        <div class="settings-row">
+          <div>
+            <div class="settings-label">Логин</div>
+            <div class="settings-hint"><code>{{ user }}</code></div>
+          </div>
+          <span class="badge">{% if is_admin %}администратор{% else %}пользователь{% endif %}</span>
+        </div>
+      </section>
+
+      <section id="password" class="settings-section">
+        <h2>Смена пароля</h2>
+        <p class="settings-hint">
+          Для смены пароля введите текущий пароль и новый (не короче 8 символов).
+        </p>
+        <form class="settings-form" method="post" action="/settings/password" autocomplete="off">
+          <div class="settings-field">
+            <label for="current-password">Текущий пароль</label>
+            <input id="current-password" name="old" type="password" required autocomplete="current-password">
+          </div>
+          <div class="settings-field">
+            <label for="new-password">Новый пароль</label>
+            <input id="new-password" name="new" type="password" required minlength="8" autocomplete="new-password">
+          </div>
+          <div class="settings-field">
+            <label for="confirm-password">Подтверждение нового пароля</label>
+            <input id="confirm-password" name="confirm" type="password" required minlength="8" autocomplete="new-password">
+          </div>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary">Сменить пароль</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="keys" class="settings-section">
+        <h2>SSH-ключи</h2>
+        <p class="settings-hint">
+          Ключи используются для доступа к репозиториям по SSH. Поддерживаются ключи в формате OpenSSH.
+        </p>
+        {% if public_keys.is_empty() %}
+          <p class="settings-hint">SSH-ключей пока нет.</p>
+        {% else %}
+          <ul class="admin-keys">
+            {% for key in public_keys %}
+            <li>
+              <code>{{ key }}</code>
+              <form class="admin-inline" method="post" action="/settings/keys/delete">
+                <input type="hidden" name="public_key" value="{{ key }}">
+                <button type="submit" class="btn btn-sm">Удалить</button>
+              </form>
+            </li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        <form class="settings-form" method="post" action="/settings/keys" autocomplete="off">
+          <div class="settings-field">
+            <label for="public-key">Добавить SSH-ключ</label>
+            <input id="public-key" name="public_key" type="text" placeholder="ssh-ed25519 AAAA... user@host" required>
+          </div>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary">Добавить ключ</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+</div>
+{% endblock %}
