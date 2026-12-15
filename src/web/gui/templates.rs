@@ -42,6 +42,65 @@ pub struct DashboardTemplate {
     pub error: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct Breadcrumb {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone)]
+pub struct FileEntryView {
+    pub name: String,
+    /// Пустая строка означает, что строку нельзя открыть (например, submodule).
+    pub url: String,
+    pub is_dir: bool,
+    pub is_submodule: bool,
+    pub size_label: String,
+}
+
+#[derive(Template)]
+#[template(path = "gui/repo.html")]
+pub struct RepoViewTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub default_branch: Option<String>,
+    pub head_short_id: Option<String>,
+    pub head_summary: Option<String>,
+    pub breadcrumbs: Vec<Breadcrumb>,
+    pub parent_url: Option<String>,
+    pub entries: Vec<FileEntryView>,
+    /// В репозитории ещё нет ни одного коммита.
+    pub empty: bool,
+    pub http_url: String,
+    pub ssh_url: String,
+}
+
+#[derive(Template)]
+#[template(path = "gui/blob.html")]
+pub struct BlobTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub default_branch: Option<String>,
+    pub head_short_id: Option<String>,
+    pub head_summary: Option<String>,
+    pub breadcrumbs: Vec<Breadcrumb>,
+    pub file_name: String,
+    pub size_label: String,
+    pub content: Option<String>,
+    pub notice: String,
+    pub is_symlink: bool,
+    pub http_url: String,
+    pub ssh_url: String,
+}
+
 #[derive(Template)]
 #[template(path = "gui/settings.html")]
 pub struct SettingsTemplate {
@@ -109,18 +168,9 @@ mod tests {
     fn formats_updated_label() {
         let now = 1_800_000_000;
         assert_eq!(format_updated_label(now, now), "обновлён только что");
-        assert_eq!(
-            format_updated_label(now - 120, now),
-            "обновлён 2 мин назад"
-        );
-        assert_eq!(
-            format_updated_label(now - 7_200, now),
-            "обновлён 2 ч назад"
-        );
-        assert_eq!(
-            format_updated_label(now - 90_000, now),
-            "обновлён вчера"
-        );
+        assert_eq!(format_updated_label(now - 120, now), "обновлён 2 мин назад");
+        assert_eq!(format_updated_label(now - 7_200, now), "обновлён 2 ч назад");
+        assert_eq!(format_updated_label(now - 90_000, now), "обновлён вчера");
         assert_eq!(
             format_updated_label(now - 259_200, now),
             "обновлён 3 дн. назад"
@@ -188,6 +238,62 @@ mod tests {
         .render_or_500();
         assert!(settings.contains(escaped));
         assert!(!settings.contains(payload));
+
+        let repo_view = RepoViewTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            is_owner: true,
+            default_branch: Some(payload.to_string()),
+            head_short_id: Some(payload.to_string()),
+            head_summary: Some(payload.to_string()),
+            breadcrumbs: vec![Breadcrumb {
+                name: payload.to_string(),
+                url: payload.to_string(),
+            }],
+            parent_url: Some(payload.to_string()),
+            entries: vec![FileEntryView {
+                name: payload.to_string(),
+                url: payload.to_string(),
+                is_dir: false,
+                is_submodule: false,
+                size_label: payload.to_string(),
+            }],
+            empty: false,
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(repo_view.contains(escaped));
+        assert!(!repo_view.contains(payload));
+
+        let blob = BlobTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: false,
+            default_branch: Some(payload.to_string()),
+            head_short_id: Some(payload.to_string()),
+            head_summary: Some(payload.to_string()),
+            breadcrumbs: vec![Breadcrumb {
+                name: payload.to_string(),
+                url: payload.to_string(),
+            }],
+            file_name: payload.to_string(),
+            size_label: payload.to_string(),
+            content: Some(payload.to_string()),
+            notice: payload.to_string(),
+            is_symlink: false,
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(blob.contains(escaped));
+        assert!(!blob.contains(payload));
     }
 
     #[test]
@@ -220,5 +326,61 @@ mod tests {
         .render_or_500();
         assert!(settings.contains(escaped));
         assert!(!settings.contains(payload));
+
+        let repo_view = RepoViewTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: "A".to_string(),
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            is_owner: true,
+            default_branch: None,
+            head_short_id: None,
+            head_summary: None,
+            breadcrumbs: vec![Breadcrumb {
+                name: payload.to_string(),
+                url: payload.to_string(),
+            }],
+            parent_url: Some(payload.to_string()),
+            entries: vec![FileEntryView {
+                name: payload.to_string(),
+                url: payload.to_string(),
+                is_dir: true,
+                is_submodule: false,
+                size_label: payload.to_string(),
+            }],
+            empty: false,
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(repo_view.contains(escaped));
+        assert!(!repo_view.contains(payload));
+
+        let blob = BlobTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: "A".to_string(),
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            is_owner: true,
+            default_branch: None,
+            head_short_id: None,
+            head_summary: None,
+            breadcrumbs: vec![Breadcrumb {
+                name: payload.to_string(),
+                url: payload.to_string(),
+            }],
+            file_name: payload.to_string(),
+            size_label: payload.to_string(),
+            content: Some(payload.to_string()),
+            notice: payload.to_string(),
+            is_symlink: false,
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(blob.contains(escaped));
+        assert!(!blob.contains(payload));
     }
 }

@@ -1,4 +1,4 @@
-use gix::bstr::ByteSlice;
+use gix::{bstr::ByteSlice, objs::tree::EntryKind};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -244,6 +244,234 @@ pub fn detect_languages_from_names<'a>(
     counts.into_iter().map(|(language, _)| language).collect()
 }
 
+// -------------------- Просмотр дерева и файлов --------------------
+
+/// Максимальный размер файла, который показываем в браузере.
+const MAX_BLOB_PREVIEW_BYTES: u64 = 512 * 1024;
+
+/// Ошибка чтения дерева/файла репозитория для GUI.
+#[derive(Debug)]
+pub enum TreeError {
+    /// В репозитории нет коммитов (HEAD ещё не указывает на ветку).
+    NoHead,
+    /// Запрошенный путь не найден в дереве `HEAD`.
+    NotFound,
+    /// Запрошенный путь указывает не на каталог.
+    NotDirectory,
+    /// Запрошенный путь указывает не на файл.
+    NotFile,
+    /// Любая другая ошибка gix.
+    Other(String),
+}
+
+/// Элемент каталога в дереве `HEAD`.
+#[derive(Debug, Clone)]
+pub struct TreeEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_submodule: bool,
+    pub size: Option<u64>,
+}
+
+/// Краткая информация о коммите `HEAD`.
+#[derive(Debug, Clone)]
+pub struct HeadInfo {
+    pub short_id: String,
+    pub summary: String,
+}
+
+/// Содержимое текущего каталога и информация о `HEAD`.
+#[derive(Debug)]
+pub struct TreeView {
+    pub entries: Vec<TreeEntry>,
+    pub head: Option<HeadInfo>,
+}
+
+/// Как показывать содержимое файла.
+#[derive(Debug)]
+pub enum BlobContent {
+    Text(String),
+    Binary,
+    TooLarge,
+}
+
+/// Просматриваемый файл.
+#[derive(Debug)]
+pub struct BlobView {
+    pub size: u64,
+    pub content: BlobContent,
+    pub is_symlink: bool,
+    pub head: Option<HeadInfo>,
+}
+
+fn git_error(error: impl std::fmt::Display) -> TreeError {
+    TreeError::Other(error.to_string())
+}
+
+fn head_info(repo: &gix::Repository) -> Option<HeadInfo> {
+    let commit = repo.head_commit().ok()?;
+    let short_id = commit.id.to_string().chars().take(7).collect();
+    let summary = commit
+        .message_raw_sloppy()
+        .lines()
+        .next()
+        .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
+    Some(HeadInfo { short_id, summary })
+}
+
+fn open_tree<'repo>(
+    repo: &'repo gix::Repository,
+    components: &[String],
+) -> Result<gix::Tree<'repo>, TreeError> {
+    let root = repo.head_tree().map_err(|_| TreeError::NoHead)?;
+    if components.is_empty() {
+        return Ok(root);
+    }
+    open_tree_from(&root, components)
+}
+
+fn open_tree_from<'repo>(
+    root: &gix::Tree<'repo>,
+    components: &[String],
+) -> Result<gix::Tree<'repo>, TreeError> {
+    let entry = root
+        .lookup_entry(components.iter().map(String::as_str))
+        .map_err(git_error)?
+        .ok_or(TreeError::NotFound)?;
+    if !entry.mode().is_tree() {
+        return Err(TreeError::NotDirectory);
+    }
+    entry
+        .object()
+        .map_err(git_error)?
+        .try_into_tree()
+        .map_err(|_| TreeError::NotDirectory)
+}
+
+fn lookup_file<'repo>(
+    repo: &'repo gix::Repository,
+    components: &[String],
+) -> Result<gix::object::tree::Entry<'repo>, TreeError> {
+    let (file_name, parents) = components.split_last().ok_or(TreeError::NotFound)?;
+    let root = repo.head_tree().map_err(|_| TreeError::NoHead)?;
+    let tree = if parents.is_empty() {
+        root
+    } else {
+        open_tree_from(&root, parents)?
+    };
+    tree.find_entry(file_name.as_str())
+        .map(|entry| entry.to_owned())
+        .ok_or(TreeError::NotFound)
+}
+
+/// Читает список файлов и каталогов по пути `components` (от корня `HEAD`).
+pub fn tree_view(path: &Path, components: &[String]) -> Result<TreeView, TreeError> {
+    let repo = gix::open(path).map_err(git_error)?;
+    let head = head_info(&repo);
+
+    if repo.head_id().is_err() {
+        return if components.is_empty() {
+            Ok(TreeView {
+                entries: Vec::new(),
+                head,
+            })
+        } else {
+            Err(TreeError::NoHead)
+        };
+    }
+
+    let tree = open_tree(&repo, components)?;
+    let mut entries = Vec::new();
+
+    for entry in tree.iter() {
+        let entry = entry.map_err(git_error)?;
+        let kind = entry.kind();
+        let name = entry.filename().to_str_lossy().into_owned();
+        let size = match kind {
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => repo
+                .find_header(entry.object_id())
+                .ok()
+                .map(|header| header.size()),
+            EntryKind::Tree | EntryKind::Commit => None,
+        };
+        entries.push(TreeEntry {
+            name,
+            is_dir: kind == EntryKind::Tree,
+            is_submodule: kind == EntryKind::Commit,
+            size,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(TreeView { entries, head })
+}
+
+/// Читает файл по пути `components` (от корня `HEAD`).
+pub fn blob_view(path: &Path, components: &[String]) -> Result<BlobView, TreeError> {
+    let repo = gix::open(path).map_err(git_error)?;
+    let head = head_info(&repo);
+    let entry = lookup_file(&repo, components)?;
+    let kind = entry.mode().kind();
+    if matches!(kind, EntryKind::Tree | EntryKind::Commit) {
+        return Err(TreeError::NotFile);
+    }
+
+    let oid = entry.object_id();
+    let size = repo.find_header(oid).map_err(git_error)?.size();
+    let content = if size > MAX_BLOB_PREVIEW_BYTES {
+        BlobContent::TooLarge
+    } else {
+        let blob = repo.find_blob(oid).map_err(git_error)?;
+        if blob.data.iter().take(8192).any(|&byte| byte == 0) {
+            BlobContent::Binary
+        } else {
+            BlobContent::Text(String::from_utf8_lossy(&blob.data).into_owned())
+        }
+    };
+
+    Ok(BlobView {
+        size,
+        content,
+        is_symlink: kind == EntryKind::Link,
+        head,
+    })
+}
+
+/// Человекочитаемый размер файла.
+#[must_use]
+pub fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    const TB: u64 = GB * 1024;
+
+    if bytes < KB {
+        return format!("{bytes} B");
+    }
+    let (factor, unit) = if bytes < MB {
+        (KB, "KB")
+    } else if bytes < GB {
+        (MB, "MB")
+    } else if bytes < TB {
+        (GB, "GB")
+    } else {
+        (TB, "TB")
+    };
+    let whole = bytes / factor;
+    let tenth = (bytes % factor) * 10 / factor;
+    if tenth == 0 {
+        format!("{whole} {unit}")
+    } else {
+        format!("{whole}.{tenth} {unit}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,17 +503,31 @@ mod tests {
     #[test]
     fn tie_breaks_alphabetically_and_keeps_all_matches() {
         let languages = detect_languages_from_names([
-            "main.c",
-            "main.cpp",
-            "main.go",
-            "main.rs",
-            "setup.py",
-            "tool.ts",
-            "tool.js",
+            "main.c", "main.cpp", "main.go", "main.rs", "setup.py", "tool.ts", "tool.js",
         ]);
         assert_eq!(
             languages,
-            vec!["C", "C++", "Go", "JavaScript", "Python", "Rust", "TypeScript"]
+            vec![
+                "C",
+                "C++",
+                "Go",
+                "JavaScript",
+                "Python",
+                "Rust",
+                "TypeScript"
+            ]
         );
+    }
+
+    #[test]
+    fn formats_sizes_with_binary_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024), "1 MB");
+        assert_eq!(format_size(1024 * 1024 * 3 / 2), "1.5 MB");
+        assert_eq!(format_size(1024 * 1024 * 1024), "1 GB");
+        assert_eq!(format_size(1024_u64.pow(4)), "1 TB");
     }
 }

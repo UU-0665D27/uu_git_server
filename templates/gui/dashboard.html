@@ -103,7 +103,7 @@
                  data-updated="{{ r.updated_ts }}">
           <div class="repo-main">
             <div class="repo-title">
-              <a class="repo-name" href="/repo/{{ r.path }}/settings">{{ r.path }}</a>
+              <a class="repo-name" href="/repo/{{ r.path }}">{{ r.path }}</a>
               <span class="badge">{% if r.is_private %}Скрытый{% else %}Публичный{% endif %}</span>
               {% if r.is_owner %}
                 <span class="badge badge-muted">владелец</span>

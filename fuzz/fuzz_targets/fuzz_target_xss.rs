@@ -3,8 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
 use uu_git_server::web::gui::templates::{
-    DashboardTemplate, ErrorTemplate, LoginTemplate, RegisterTemplate, RenderOr500, RepoEntry,
-    SettingsTemplate,
+    BlobTemplate, Breadcrumb, DashboardTemplate, ErrorTemplate, FileEntryView, LoginTemplate,
+    RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -117,12 +117,7 @@ fuzz_target!(|data: &[u8]| {
     // Имя в навигации и сайдбаре, аватар, списки языков.
     assert_escaped(&dashboard_stored, &raw, &escaped, "dashboard stored user");
     // Поля репозиториев (path, http_url, ssh_url, languages, updated_label и data-атрибуты).
-    assert_escaped(
-        &dashboard_stored,
-        &raw,
-        &escaped,
-        "dashboard stored repos",
-    );
+    assert_escaped(&dashboard_stored, &raw, &escaped, "dashboard stored repos");
 
     // Страница настроек: имя, владелец, репозиторий, ветка, коллабораторы,
     // clone-URL и flash-сообщение.
@@ -140,4 +135,60 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&settings, &raw, &escaped, "settings page");
+
+    // Страница репозитория: имена файлов/каталогов, крошки, HEAD и clone-URL.
+    let repo_view = RepoViewTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: false,
+        is_owner: true,
+        default_branch: Some(raw.clone()),
+        head_short_id: Some(raw.clone()),
+        head_summary: Some(raw.clone()),
+        breadcrumbs: vec![Breadcrumb {
+            name: raw.clone(),
+            url: raw.clone(),
+        }],
+        parent_url: Some(raw.clone()),
+        entries: vec![FileEntryView {
+            name: raw.clone(),
+            url: raw.clone(),
+            is_dir: false,
+            is_submodule: false,
+            size_label: raw.clone(),
+        }],
+        empty: false,
+        http_url: raw.clone(),
+        ssh_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&repo_view, &raw, &escaped, "repository page");
+
+    // Просмотр файла: имя, содержимое и уведомления.
+    let blob = BlobTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: false,
+        default_branch: Some(raw.clone()),
+        head_short_id: Some(raw.clone()),
+        head_summary: Some(raw.clone()),
+        breadcrumbs: vec![Breadcrumb {
+            name: raw.clone(),
+            url: raw.clone(),
+        }],
+        file_name: raw.clone(),
+        size_label: raw.clone(),
+        content: Some(raw.clone()),
+        notice: raw.clone(),
+        is_symlink: false,
+        http_url: raw.clone(),
+        ssh_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&blob, &raw, &escaped, "blob page");
 });

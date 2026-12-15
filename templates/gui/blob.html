@@ -1,0 +1,75 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <span class="top-user">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </span>
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    {% for crumb in breadcrumbs %}
+      <span>/</span>
+      {% if crumb.url.is_empty() %}
+        <span>{{ crumb.name }}</span>
+      {% else %}
+        <a href="{{ crumb.url }}">{{ crumb.name }}</a>
+      {% endif %}
+    {% endfor %}
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ file_name }}</h1>
+      <span class="badge">{{ size_label }}</span>
+      {% if is_symlink %}
+        <span class="badge badge-muted">символическая ссылка</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if is_owner %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    {% if let Some(branch) = default_branch %}
+      <span class="branch-chip">{{ branch }}</span>
+    {% endif %}
+    {% if let Some(id) = head_short_id %}
+      <span class="commit-meta">
+        <code>{{ id }}</code>
+        {% if let Some(summary) = head_summary %}
+          <span class="commit-summary">{{ summary }}</span>
+        {% endif %}
+      </span>
+    {% endif %}
+  </div>
+
+  {% if let Some(content) = content %}
+    <pre class="blob-content">{{ content }}</pre>
+  {% endif %}
+  {% if !notice.is_empty() %}
+    <div class="empty-state">{{ notice }}</div>
+  {% endif %}
+</div>
+{% endblock %}

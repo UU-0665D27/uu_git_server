@@ -302,6 +302,123 @@
       font-size: 13px;
     }
 
+    .repo-page { max-width: 1280px; margin: 0 auto; padding: 24px 24px 72px; }
+    .repo-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+    .repo-head-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .repo-head-title h1 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 400;
+      line-height: 1.25;
+      word-break: break-word;
+    }
+    .repo-head-actions { display: flex; align-items: center; gap: 8px; }
+    .repo-subbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 0;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .branch-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--subtle);
+      color: var(--fg);
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .commit-meta { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+    .commit-meta code {
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--subtle);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .commit-summary {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 60ch;
+    }
+    .file-list {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .file-row {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr) 110px;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-top: 1px solid var(--border-muted);
+      color: var(--fg);
+      font-size: 14px;
+    }
+    .file-row:first-child { border-top: 0; }
+    a.file-row:hover { background: var(--subtle); text-decoration: none; }
+    a.file-row:hover .file-name { color: var(--accent); }
+    .file-head {
+      background: var(--subtle);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .file-icon {
+      display: inline-grid;
+      place-items: center;
+      width: 20px;
+      text-align: center;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .file-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-size {
+      text-align: right;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .empty-clone { max-width: 520px; margin: 14px auto 0; }
+    .blob-content {
+      margin: 0;
+      padding: 16px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--subtle);
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      tab-size: 4;
+    }
+
     .repo-list { border-top: 1px solid var(--border-muted); }
     .repo-row {
       display: flex;
@@ -411,11 +528,13 @@
 
     @media (max-width: 560px) {
       .topbar-inner, .profile-tabs-inner, .profile-layout { padding-left: 16px; padding-right: 16px; }
+      .repo-page { padding: 16px 16px 56px; }
       .repo-row { flex-direction: column; }
       .repo-actions { width: 100%; }
       .code-menu { width: 100%; }
       .code-menu > summary { width: 100%; }
       .code-panel { right: auto; left: 0; }
+      .file-row { grid-template-columns: 24px minmax(0, 1fr) 72px; padding: 8px; }
     }
   </style>
 </head>

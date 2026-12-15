@@ -1,0 +1,121 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <span class="top-user">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </span>
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    {% for crumb in breadcrumbs %}
+      <span>/</span>
+      <a href="{{ crumb.url }}">{{ crumb.name }}</a>
+    {% endfor %}
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ owner }}/{{ repo }}</h1>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if is_owner %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+      <details class="code-menu">
+        <summary class="btn btn-sm">Клонировать</summary>
+        <div class="code-panel">
+          <div class="clone-label">HTTP</div>
+          <div class="clone-row">
+            <input type="text" readonly value="git clone {{ http_url }}" aria-label="HTTP clone URL">
+            <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+          </div>
+          <div class="clone-label">SSH</div>
+          <div class="clone-row">
+            <input type="text" readonly value="git clone {{ ssh_url }}" aria-label="SSH clone URL">
+            <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    {% if let Some(branch) = default_branch %}
+      <span class="branch-chip">{{ branch }}</span>
+    {% endif %}
+    {% if let Some(id) = head_short_id %}
+      <span class="commit-meta">
+        <code>{{ id }}</code>
+        {% if let Some(summary) = head_summary %}
+          <span class="commit-summary">{{ summary }}</span>
+        {% endif %}
+      </span>
+    {% endif %}
+  </div>
+
+  {% if empty %}
+    <div class="empty-state">
+      Репозиторий пока пуст. Запушьте первый коммит, чтобы увидеть файлы:
+      <div class="clone-row empty-clone">
+        <input type="text" readonly value="git clone {{ http_url }}" aria-label="HTTP clone URL">
+        <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+      </div>
+    </div>
+  {% elif entries.is_empty() %}
+    <div class="empty-state">В этом каталоге нет файлов.</div>
+  {% else %}
+    <div class="file-list">
+      <div class="file-row file-head">
+        <span class="file-icon" aria-hidden="true"></span>
+        <span class="file-name">Имя</span>
+        <span class="file-size">Размер</span>
+      </div>
+      {% if let Some(parent) = parent_url %}
+        <a class="file-row" href="{{ parent }}">
+          <span class="file-icon" aria-hidden="true">↰</span>
+          <span class="file-name">..</span>
+          <span class="file-size"></span>
+        </a>
+      {% endif %}
+      {% for e in entries %}
+        {% if e.url.is_empty() %}
+          <div class="file-row">
+            <span class="file-icon" aria-hidden="true">{% if e.is_submodule %}🔗{% else %}📄{% endif %}</span>
+            <span class="file-name">{{ e.name }}{% if e.is_submodule %} <span class="badge">submodule</span>{% endif %}</span>
+            <span class="file-size">{{ e.size_label }}</span>
+          </div>
+        {% else %}
+          <a class="file-row" href="{{ e.url }}">
+            <span class="file-icon" aria-hidden="true">{% if e.is_dir %}📁{% else %}📄{% endif %}</span>
+            <span class="file-name">{{ e.name }}</span>
+            <span class="file-size">{{ e.size_label }}</span>
+          </a>
+        {% endif %}
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

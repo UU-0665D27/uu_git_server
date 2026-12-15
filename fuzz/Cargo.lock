@@ -4658,6 +4658,7 @@ dependencies = [
  "landlock",
  "libc",
  "mongodb",
+ "percent-encoding",
  "regex",
  "rmp-serde",
  "russh",
