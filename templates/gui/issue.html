@@ -106,6 +106,9 @@
           {% endif %}
           {% if c.can_edit %}
             <a class="btn btn-sm comment-edit-link" href="{{ c.edit_url }}">Редактировать</a>
+            <form method="post" action="{{ c.delete_url }}" style="margin:0" onsubmit="return confirm('Удалить комментарий?')">
+              <button type="submit" class="btn btn-sm comment-delete-link">Удалить</button>
+            </form>
           {% endif %}
         </div>
         <div class="issue-card-body">{{ c.body }}</div>

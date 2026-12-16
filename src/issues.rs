@@ -509,6 +509,36 @@ impl IssueManager {
         Ok(result.matched_count > 0)
     }
 
+    /// Удаляет комментарий из issue и уменьшает `comment_count`.
+    ///
+    /// Возвращает `false`, если issue или комментарий не найден.
+    pub async fn delete_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        comment_id: ObjectId,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let result = self
+            .issues()
+            .update_one(
+                doc! {
+                    "owner": owner,
+                    "repo": repo,
+                    "number": number,
+                    "comments._id": comment_id,
+                },
+                doc! {
+                    "$pull": { "comments": { "_id": comment_id } },
+                    "$inc": { "comment_count": -1_i64 },
+                    "$set": { "updated_at": now }
+                },
+            )
+            .await?;
+        Ok(result.matched_count > 0)
+    }
+
     /// Меняет статус issue; возвращает `false`, если issue не найден.
     pub async fn set_state(
         &self,

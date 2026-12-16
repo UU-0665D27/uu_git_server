@@ -354,6 +354,7 @@ pub struct IssueCommentView {
     pub edited_label: Option<String>,
     pub can_edit: bool,
     pub edit_url: String,
+    pub delete_url: String,
     pub revisions: Vec<IssueCommentRevisionView>,
 }
 
@@ -1163,6 +1164,7 @@ mod tests {
                 edited_label: Some(payload.to_string()),
                 can_edit: true,
                 edit_url: payload.to_string(),
+                delete_url: payload.to_string(),
                 revisions: vec![IssueCommentRevisionView {
                     number: 1,
                     edited_by: payload.to_string(),

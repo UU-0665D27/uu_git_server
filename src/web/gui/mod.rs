@@ -166,6 +166,10 @@ fn issue_routes() -> Router<Config> {
             get(issue_comment_edit_form).post(issue_comment_edit_submit),
         )
         .route(
+            "/repo/{owner}/{repo}/issues/{number}/comments/{comment_id}/delete",
+            post(issue_comment_delete_submit),
+        )
+        .route(
             "/repo/{owner}/{repo}/issues/{number}/state",
             post(issue_state_submit),
         )
@@ -2074,6 +2078,14 @@ fn render_forbidden_comment_action() -> Response {
     )
 }
 
+fn render_forbidden_comment_delete() -> Response {
+    render_error_page(
+        StatusCode::FORBIDDEN,
+        "Доступ запрещён",
+        "You cannot delete this comment",
+    )
+}
+
 fn find_issue_comment<'a>(
     issue: &'a Issue,
     raw_id: &str,
@@ -2119,6 +2131,7 @@ fn issue_message(saved: Option<&str>) -> Option<String> {
         Some("edited") => Some("Issue обновлён".to_string()),
         Some("comment_edited") => Some("Комментарий изменён".to_string()),
         Some("comment_unchanged") => Some("Комментарий не изменён".to_string()),
+        Some("comment_deleted") => Some("Комментарий удалён".to_string()),
         _ => None,
     }
 }
@@ -2497,6 +2510,7 @@ async fn issue_view(
                 chrome.admin,
             ),
             edit_url: format!("{base_url}/comments/{}/edit", comment.id),
+            delete_url: format!("{base_url}/comments/{}/delete", comment.id),
             revisions: comment_revision_views(comment, now_ts),
         })
         .collect();
@@ -2767,6 +2781,51 @@ async fn issue_comment_edit_submit(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Ошибка сервера",
                 "Не удалось обновить комментарий",
+            )
+        }
+    }
+}
+
+async fn issue_comment_delete_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number, comment_id)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let Some((parsed_id, comment)) = find_issue_comment(&issue, &comment_id) else {
+        return render_comment_not_found();
+    };
+    let admin = is_admin(&username).await;
+    if !can_edit_comment(
+        Some(&username),
+        &owner,
+        &metadata.collaborators,
+        &comment.author,
+        admin,
+    ) {
+        return render_forbidden_comment_delete();
+    }
+    let issue_number = issue.number;
+    let comment_id = comment.id.clone();
+    let manager = IssueManager::new(crate::db::get());
+    match manager
+        .delete_comment(&owner, &repo, issue_number, parsed_id, now_unix())
+        .await
+    {
+        Ok(true) => issue_redirect(&owner, &repo, issue_number, Some("comment_deleted"), None),
+        Ok(false) => render_comment_not_found(),
+        Err(error) => {
+            warn!(
+                "Failed to delete comment {comment_id} on issue #{issue_number} in {owner}/{repo}: {error}"
+            );
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось удалить комментарий",
             )
         }
     }
@@ -4816,6 +4875,10 @@ mod tests {
         assert_eq!(
             issue_message(Some("comment_unchanged")).as_deref(),
             Some("Комментарий не изменён")
+        );
+        assert_eq!(
+            issue_message(Some("comment_deleted")).as_deref(),
+            Some("Комментарий удалён")
         );
         assert_eq!(issue_message(None), None);
     }

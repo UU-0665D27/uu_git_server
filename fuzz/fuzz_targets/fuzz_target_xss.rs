@@ -454,6 +454,7 @@ fuzz_target!(|data: &[u8]| {
             edited_label: Some(raw.clone()),
             can_edit: true,
             edit_url: raw.clone(),
+            delete_url: raw.clone(),
             revisions: vec![IssueCommentRevisionView {
                 number: 1,
                 edited_by: raw.clone(),
