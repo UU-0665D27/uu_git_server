@@ -330,13 +330,31 @@ pub struct IssuesTemplate {
     pub error: Option<String>,
 }
 
+/// Одно изменение комментария: diff от предыдущего текста к следующему.
+#[derive(Clone)]
+pub struct IssueCommentRevisionView {
+    pub number: usize,
+    pub edited_by: String,
+    pub edited_label: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub truncated: bool,
+    pub hunks: Vec<DiffHunkView>,
+}
+
 /// Комментарий к issue на странице просмотра.
 #[derive(Clone)]
 pub struct IssueCommentView {
+    pub id: String,
     pub author: String,
     pub author_initial: String,
     pub body: String,
     pub created_label: String,
+    /// Заполнено, если комментарий редактировали.
+    pub edited_label: Option<String>,
+    pub can_edit: bool,
+    pub edit_url: String,
+    pub revisions: Vec<IssueCommentRevisionView>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -393,6 +411,30 @@ pub struct IssueFormTemplate {
     pub body_value: String,
     pub error: Option<String>,
     pub issues_url: String,
+    pub files_url: String,
+    pub history_url: String,
+}
+
+/// Форма редактирования комментария к issue.
+#[derive(Template)]
+#[template(path = "gui/issue_comment_form.html")]
+pub struct IssueCommentFormTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub number: i64,
+    pub comment_author: String,
+    pub heading: String,
+    pub action_url: String,
+    pub cancel_url: String,
+    pub body_value: String,
+    pub error: Option<String>,
+    pub issues_url: String,
+    pub issue_url: String,
     pub files_url: String,
     pub history_url: String,
 }
@@ -1113,10 +1155,23 @@ mod tests {
             updated_label: payload.to_string(),
             closed_note: Some(payload.to_string()),
             comments: vec![IssueCommentView {
+                id: payload.to_string(),
                 author: payload.to_string(),
                 author_initial: payload.to_string(),
                 body: payload.to_string(),
                 created_label: payload.to_string(),
+                edited_label: Some(payload.to_string()),
+                can_edit: true,
+                edit_url: payload.to_string(),
+                revisions: vec![IssueCommentRevisionView {
+                    number: 1,
+                    edited_by: payload.to_string(),
+                    edited_label: payload.to_string(),
+                    additions: 1,
+                    deletions: 1,
+                    truncated: true,
+                    hunks: sample_diff_summary(payload).files[0].hunks.clone(),
+                }],
             }],
             can_modify: true,
             can_edit: true,
@@ -1135,6 +1190,8 @@ mod tests {
         assert!(issue.contains("#42"));
         assert!(issue.contains("Переоткрыть"));
         assert!(issue.contains("Добавить комментарий"));
+        assert!(issue.contains("comment-diff-tab"));
+        assert!(issue.contains("Редактировать"));
     }
 
     #[test]
@@ -1165,6 +1222,66 @@ mod tests {
         assert!(!form.contains(payload));
         assert!(form.contains(r#"name="title""#));
         assert!(form.contains(r#"name="body""#));
+    }
+
+    #[test]
+    fn issue_comment_form_template_escapes_comment_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+        let form = IssueCommentFormTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            number: 7,
+            comment_author: payload.to_string(),
+            heading: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            body_value: payload.to_string(),
+            error: Some(payload.to_string()),
+            issues_url: payload.to_string(),
+            issue_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(form.contains(escaped));
+        assert!(!form.contains(payload));
+        assert!(form.contains(r#"name="body""#));
+        assert!(form.contains("Сохранить"));
+    }
+
+    #[test]
+    fn issue_comment_form_escapes_attribute_breakout_quotes() {
+        let payload = r#"" autofocus onfocus="alert(1)"#;
+        let escaped = "&#34; autofocus onfocus=&#34;alert(1)";
+        let form = IssueCommentFormTemplate {
+            user: "alice".to_string(),
+            avatar_initial: "A".to_string(),
+            is_admin: false,
+            owner: "alice".to_string(),
+            repo: "repo".to_string(),
+            is_private: false,
+            is_owner: true,
+            number: 1,
+            comment_author: payload.to_string(),
+            heading: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            body_value: payload.to_string(),
+            error: Some(payload.to_string()),
+            issues_url: payload.to_string(),
+            issue_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(form.contains(escaped));
+        assert!(!form.contains(payload));
     }
 
     #[test]

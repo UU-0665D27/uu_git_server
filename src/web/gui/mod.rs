@@ -9,8 +9,8 @@ use crate::{
     git::create_bare_repo::create_bare_repo,
     gpg::{GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
     issues::{
-        Issue, IssueManager, IssueState, can_modify_issue, validate_comment_body,
-        validate_issue_fields,
+        Issue, IssueComment, IssueManager, IssueState, can_edit_comment, can_modify_issue,
+        parse_comment_id, validate_comment_body, validate_issue_fields,
     },
     mirror,
     repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
@@ -25,11 +25,11 @@ use crate::{
             AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
             Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView,
             CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView,
-            DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentView,
-            IssueEntryView, IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate,
-            LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry,
-            RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
-            format_time_label, format_updated_label,
+            DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
+            IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate,
+            IssueTabView, IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate, MirrorView,
+            RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+            UpstreamBranchView, UserSettingsTemplate, format_time_label, format_updated_label,
         },
     },
 };
@@ -160,6 +160,10 @@ fn issue_routes() -> Router<Config> {
         .route(
             "/repo/{owner}/{repo}/issues/{number}/comments",
             post(issue_comment_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/issues/{number}/comments/{comment_id}/edit",
+            get(issue_comment_edit_form).post(issue_comment_edit_submit),
         )
         .route(
             "/repo/{owner}/{repo}/issues/{number}/state",
@@ -1551,6 +1555,30 @@ async fn load_keyring(needs_verification: bool) -> KeyRing {
     }
 }
 
+fn diff_hunks_view(hunks: Vec<crate::web::gui::diff::DiffHunk>) -> Vec<DiffHunkView> {
+    hunks
+        .into_iter()
+        .map(|hunk| DiffHunkView {
+            header: hunk.header,
+            lines: hunk
+                .lines
+                .into_iter()
+                .map(|line| DiffLineView {
+                    kind_class: line.kind.class().to_string(),
+                    sign: line.kind.sign().to_string(),
+                    old_line: line
+                        .old_line
+                        .map_or_else(String::new, |number| number.to_string()),
+                    new_line: line
+                        .new_line
+                        .map_or_else(String::new, |number| number.to_string()),
+                    text: line.text,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 fn diff_summary_view(changes: crate::web::gui::diff::DiffChanges) -> DiffSummaryView {
     let files = changes
         .files
@@ -1565,28 +1593,7 @@ fn diff_summary_view(changes: crate::web::gui::diff::DiffChanges) -> DiffSummary
             additions: file.additions,
             deletions: file.deletions,
             has_stats: file.has_stats,
-            hunks: file
-                .hunks
-                .into_iter()
-                .map(|hunk| DiffHunkView {
-                    header: hunk.header,
-                    lines: hunk
-                        .lines
-                        .into_iter()
-                        .map(|line| DiffLineView {
-                            kind_class: line.kind.class().to_string(),
-                            sign: line.kind.sign().to_string(),
-                            old_line: line
-                                .old_line
-                                .map_or_else(String::new, |number| number.to_string()),
-                            new_line: line
-                                .new_line
-                                .map_or_else(String::new, |number| number.to_string()),
-                            text: line.text,
-                        })
-                        .collect(),
-                })
-                .collect(),
+            hunks: diff_hunks_view(file.hunks),
             notice: file.notice,
         })
         .collect();
@@ -1597,6 +1604,40 @@ fn diff_summary_view(changes: crate::web::gui::diff::DiffChanges) -> DiffSummary
         deletions: changes.deletions,
         truncated: changes.truncated,
     }
+}
+
+fn comment_edited_label(comment: &IssueComment, now_ts: i64) -> Option<String> {
+    let (editor, edited_at) = if let Some(revision) = comment.revisions.last() {
+        (revision.edited_by.as_str(), revision.edited_at)
+    } else {
+        (comment.edited_by.as_deref()?, comment.edited_at?)
+    };
+    Some(format!(
+        "изменён {} · {}",
+        editor,
+        format_time_label(edited_at, now_ts)
+    ))
+}
+
+fn comment_revision_views(comment: &IssueComment, now_ts: i64) -> Vec<IssueCommentRevisionView> {
+    let mut views = Vec::with_capacity(comment.revisions.len());
+    for (index, revision) in comment.revisions.iter().enumerate() {
+        let new_body = comment
+            .revisions
+            .get(index + 1)
+            .map_or(comment.body.as_str(), |next| next.body.as_str());
+        let diff = crate::web::gui::diff::text_diff_lines(&revision.body, new_body);
+        views.push(IssueCommentRevisionView {
+            number: index + 1,
+            edited_by: revision.edited_by.clone(),
+            edited_label: format_time_label(revision.edited_at, now_ts),
+            additions: diff.additions,
+            deletions: diff.deletions,
+            truncated: diff.truncated,
+            hunks: diff_hunks_view(diff.hunks),
+        });
+    }
+    views
 }
 
 fn commit_display_summary(summary: &str) -> String {
@@ -2017,6 +2058,35 @@ fn render_forbidden_issue_action() -> Response {
     )
 }
 
+fn render_comment_not_found() -> Response {
+    render_error_page(
+        StatusCode::NOT_FOUND,
+        "Комментарий не найден",
+        "Comment not found",
+    )
+}
+
+fn render_forbidden_comment_action() -> Response {
+    render_error_page(
+        StatusCode::FORBIDDEN,
+        "Доступ запрещён",
+        "You cannot edit this comment",
+    )
+}
+
+fn find_issue_comment<'a>(
+    issue: &'a Issue,
+    raw_id: &str,
+) -> Option<(mongodb::bson::oid::ObjectId, &'a IssueComment)> {
+    let comment_id = parse_comment_id(raw_id)?;
+    let id_hex = comment_id.to_hex();
+    issue
+        .comments
+        .iter()
+        .find(|comment| comment.id == id_hex)
+        .map(|comment| (comment_id, comment))
+}
+
 fn format_comment_count(count: i64) -> String {
     let count = count.max(0);
     let last_two = count % 100;
@@ -2047,6 +2117,8 @@ fn issue_message(saved: Option<&str>) -> Option<String> {
         Some("comment") => Some("Комментарий добавлен".to_string()),
         Some("state") => Some("Статус issue обновлён".to_string()),
         Some("edited") => Some("Issue обновлён".to_string()),
+        Some("comment_edited") => Some("Комментарий изменён".to_string()),
+        Some("comment_unchanged") => Some("Комментарий не изменён".to_string()),
         _ => None,
     }
 }
@@ -2067,6 +2139,27 @@ fn issue_redirect(
         url.push_str("?err=");
         url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
     }
+    Redirect::to(&url).into_response()
+}
+
+fn issue_comment_redirect(
+    owner: &str,
+    repo: &str,
+    number: i64,
+    comment_id: &str,
+    saved: Option<&str>,
+    err: Option<&str>,
+) -> Response {
+    let mut url = format!("/repo/{owner}/{repo}/issues/{number}");
+    if let Some(saved) = saved {
+        url.push_str("?saved=");
+        url.push_str(&utf8_percent_encode(saved, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    let _ = write!(url, "#comment-{comment_id}");
     Redirect::to(&url).into_response()
 }
 
@@ -2385,14 +2478,26 @@ async fn issue_view(
         chrome.admin,
     );
     let now_ts = now_unix();
+    let base_url = format!("/repo/{owner}/{repo}/issues/{}", issue.number);
     let comments = issue
         .comments
         .iter()
         .map(|comment| IssueCommentView {
+            id: comment.id.clone(),
             author: comment.author.clone(),
             author_initial: avatar_initial(Some(&comment.author)),
             body: comment.body.clone(),
             created_label: format_time_label(comment.created_at, now_ts),
+            edited_label: comment_edited_label(comment, now_ts),
+            can_edit: can_edit_comment(
+                username.as_deref(),
+                &owner,
+                &metadata.collaborators,
+                &comment.author,
+                chrome.admin,
+            ),
+            edit_url: format!("{base_url}/comments/{}/edit", comment.id),
+            revisions: comment_revision_views(comment, now_ts),
         })
         .collect();
     let is_closed = issue.state == IssueState::Closed;
@@ -2400,7 +2505,6 @@ async fn issue_view(
         let actor = issue.closed_by.as_deref().unwrap_or("—");
         format!("закрыт: {actor} · {}", format_time_label(closed_at, now_ts))
     });
-    let base_url = format!("/repo/{owner}/{repo}/issues/{}", issue.number);
     let issues_url = format!("/repo/{owner}/{repo}/issues");
     let message = issue_message(query.saved.as_deref());
     let error = query.err.filter(|message| !message.is_empty());
@@ -2481,6 +2585,190 @@ async fn issue_comment_submit(
             }
         }
         Err(message) => issue_redirect(&owner, &repo, issue.number, None, Some(message)),
+    }
+}
+
+struct IssueCommentFormPage<'a> {
+    config: &'a Config,
+    owner: &'a str,
+    repo: &'a str,
+    metadata: &'a RepositoryMetadata,
+    username: &'a str,
+    number: i64,
+    comment_id: &'a str,
+    comment_author: &'a str,
+    body_value: String,
+    error: Option<String>,
+    status: StatusCode,
+}
+
+async fn render_issue_comment_form_page(page: IssueCommentFormPage<'_>) -> Response {
+    let repo_path = page
+        .config
+        .general
+        .repos_base
+        .join(page.owner)
+        .join(page.repo);
+    let chrome = load_page_chrome(page.owner, &repo_path, Some(page.username), page.metadata).await;
+    let issues_url = format!("/repo/{}/{}/issues", page.owner, page.repo);
+    let issue_page = format!("/repo/{}/{}/issues/{}", page.owner, page.repo, page.number);
+    let action_url = format!("{issue_page}/comments/{}/edit", page.comment_id);
+    let cancel_url = format!("{issue_page}#comment-{}", page.comment_id);
+    let template = IssueCommentFormTemplate {
+        user: page.username.to_string(),
+        avatar_initial: avatar_initial(Some(page.username)),
+        is_admin: chrome.admin,
+        owner: page.owner.to_string(),
+        repo: page.repo.to_string(),
+        is_private: chrome.is_private,
+        is_owner: chrome.is_owner,
+        number: page.number,
+        comment_author: page.comment_author.to_string(),
+        heading: "Редактировать комментарий".to_string(),
+        action_url,
+        cancel_url,
+        body_value: page.body_value,
+        error: page.error,
+        issues_url,
+        issue_url: issue_page,
+        files_url: tree_url_at(page.owner, page.repo, None, None, &[]),
+        history_url: history_branch_url(page.owner, page.repo, None),
+    };
+    (page.status, Html(template.render_or_500())).into_response()
+}
+
+async fn issue_comment_edit_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number, comment_id)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let Some((_, comment)) = find_issue_comment(&issue, &comment_id) else {
+        return render_comment_not_found();
+    };
+    let admin = is_admin(&username).await;
+    if !can_edit_comment(
+        Some(&username),
+        &owner,
+        &metadata.collaborators,
+        &comment.author,
+        admin,
+    ) {
+        return render_forbidden_comment_action();
+    }
+    let comment_id = comment.id.clone();
+    let comment_author = comment.author.clone();
+    let body_value = comment.body.clone();
+    render_issue_comment_form_page(IssueCommentFormPage {
+        config: &config,
+        owner: &owner,
+        repo: &repo,
+        metadata: &metadata,
+        username: &username,
+        number: issue.number,
+        comment_id: &comment_id,
+        comment_author: &comment_author,
+        body_value,
+        error: None,
+        status: StatusCode::OK,
+    })
+    .await
+}
+
+async fn issue_comment_edit_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number, comment_id)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueCommentForm>,
+) -> Response {
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let Some((parsed_id, comment)) = find_issue_comment(&issue, &comment_id) else {
+        return render_comment_not_found();
+    };
+    let admin = is_admin(&username).await;
+    if !can_edit_comment(
+        Some(&username),
+        &owner,
+        &metadata.collaborators,
+        &comment.author,
+        admin,
+    ) {
+        return render_forbidden_comment_action();
+    }
+    let issue_number = issue.number;
+    let comment_id = comment.id.clone();
+    let comment_author = comment.author.clone();
+    let old_body = comment.body.clone();
+    let new_body = match validate_comment_body(&form.body) {
+        Ok(body) => body,
+        Err(message) => {
+            return render_issue_comment_form_page(IssueCommentFormPage {
+                config: &config,
+                owner: &owner,
+                repo: &repo,
+                metadata: &metadata,
+                username: &username,
+                number: issue_number,
+                comment_id: &comment_id,
+                comment_author: &comment_author,
+                body_value: form.body,
+                error: Some(message.to_string()),
+                status: StatusCode::BAD_REQUEST,
+            })
+            .await;
+        }
+    };
+    if new_body == old_body {
+        return issue_comment_redirect(
+            &owner,
+            &repo,
+            issue_number,
+            &comment_id,
+            Some("comment_unchanged"),
+            None,
+        );
+    }
+    let manager = IssueManager::new(crate::db::get());
+    match manager
+        .edit_comment(
+            &owner,
+            &repo,
+            issue_number,
+            parsed_id,
+            &old_body,
+            &new_body,
+            &username,
+            now_unix(),
+        )
+        .await
+    {
+        Ok(true) => issue_comment_redirect(
+            &owner,
+            &repo,
+            issue_number,
+            &comment_id,
+            Some("comment_edited"),
+            None,
+        ),
+        Ok(false) => render_comment_not_found(),
+        Err(error) => {
+            warn!(
+                "Failed to edit comment {comment_id} on issue #{issue_number} in {owner}/{repo}: {error}"
+            );
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось обновить комментарий",
+            )
+        }
     }
 }
 
@@ -4521,7 +4809,78 @@ mod tests {
             issue_message(Some("edited")).as_deref(),
             Some("Issue обновлён")
         );
+        assert_eq!(
+            issue_message(Some("comment_edited")).as_deref(),
+            Some("Комментарий изменён")
+        );
+        assert_eq!(
+            issue_message(Some("comment_unchanged")).as_deref(),
+            Some("Комментарий не изменён")
+        );
         assert_eq!(issue_message(None), None);
+    }
+
+    #[test]
+    fn builds_comment_diff_revisions() {
+        use crate::issues::{IssueComment, IssueCommentRevision};
+        let comment = IssueComment {
+            id: "0123456789abcdef01234567".to_string(),
+            author: "alice".to_string(),
+            body: "line1\nline2 changed\nline3".to_string(),
+            created_at: 100,
+            edited_at: Some(300),
+            edited_by: Some("bob".to_string()),
+            revisions: vec![
+                IssueCommentRevision {
+                    body: "line1\nline2\nline3".to_string(),
+                    edited_at: 200,
+                    edited_by: "alice".to_string(),
+                },
+                IssueCommentRevision {
+                    body: "line1\nline2 changed".to_string(),
+                    edited_at: 300,
+                    edited_by: "bob".to_string(),
+                },
+            ],
+        };
+        let label = comment_edited_label(&comment, 380).unwrap();
+        assert_eq!(label, "изменён bob · 1 мин назад");
+        let revisions = comment_revision_views(&comment, 380);
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0].number, 1);
+        assert_eq!(revisions[0].edited_by, "alice");
+        assert_eq!(revisions[0].additions, 1);
+        assert_eq!(revisions[0].deletions, 2);
+        assert!(
+            revisions[0]
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.sign == "+" && line.text == "line2 changed")
+        );
+        assert_eq!(revisions[1].number, 2);
+        assert_eq!(revisions[1].edited_by, "bob");
+        assert_eq!(revisions[1].additions, 1);
+        assert_eq!(revisions[1].deletions, 0);
+
+        let issue = Issue {
+            number: 1,
+            title: "t".to_string(),
+            body: String::new(),
+            author: "alice".to_string(),
+            state: IssueState::Open,
+            created_at: 100,
+            updated_at: 300,
+            closed_at: None,
+            closed_by: None,
+            comments: vec![comment],
+        };
+        let id = issue.comments[0].id.clone();
+        let (parsed, found) = find_issue_comment(&issue, &id).unwrap();
+        assert_eq!(parsed.to_hex(), id);
+        assert_eq!(found.author, "alice");
+        assert!(find_issue_comment(&issue, "bad").is_none());
+        assert!(find_issue_comment(&issue, "000000000000000000000000").is_none());
     }
 
     #[test]

@@ -203,14 +203,19 @@ fn format_hunk_header(header: HunkHeader) -> String {
     )
 }
 
-struct TextDiff {
-    hunks: Vec<DiffHunk>,
-    additions: u32,
-    deletions: u32,
-    truncated: bool,
+/// Результат построчного unified-diff двух текстов.
+pub struct TextDiff {
+    /// Хунки unified-diff.
+    pub hunks: Vec<DiffHunk>,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Строки diff были усечены по `MAX_DIFF_LINES_PER_FILE`.
+    pub truncated: bool,
 }
 
-fn text_diff(old: &[u8], new: &[u8]) -> TextDiff {
+/// Строит нативный построчный unified-diff двух текстов через `gix`/`imara-diff`.
+#[must_use]
+pub fn text_diff(old: &[u8], new: &[u8]) -> TextDiff {
     let input = InternedInput::new(old, new);
     let diff = gix::diff::blob::diff_with_slider_heuristics(Algorithm::Histogram, &input);
     let additions = diff.count_additions();
@@ -277,6 +282,21 @@ fn text_diff(old: &[u8], new: &[u8]) -> TextDiff {
         deletions,
         truncated,
     }
+}
+
+/// Строит построчный diff текстов (например, комментариев), добавляя завершающий
+/// перевод строки к последней строке, чтобы отсутствие `\n` в конце не создавало
+/// ложную разницу.
+#[must_use]
+pub fn text_diff_lines(old: &str, new: &str) -> TextDiff {
+    fn normalized(text: &str) -> Vec<u8> {
+        let mut bytes = text.as_bytes().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+    text_diff(&normalized(old), &normalized(new))
 }
 
 fn is_binary(data: &[u8]) -> bool {

@@ -7,8 +7,9 @@ use uu_git_server::web::gui::templates::{
     AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView, Breadcrumb,
     CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView, CommitsTemplate,
     CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView, DiffSummaryView,
-    ErrorTemplate, FileDiffView, FileEntryView, IssueCommentView, IssueEntryView,
-    IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate,
+    ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
+    IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate, IssueTabView,
+    IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate,
     MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
     UpstreamBranchView, UserSettingsTemplate,
 };
@@ -445,10 +446,32 @@ fuzz_target!(|data: &[u8]| {
         updated_label: raw.clone(),
         closed_note: Some(raw.clone()),
         comments: vec![IssueCommentView {
+            id: raw.clone(),
             author: raw.clone(),
             author_initial: raw.clone(),
             body: raw.clone(),
             created_label: raw.clone(),
+            edited_label: Some(raw.clone()),
+            can_edit: true,
+            edit_url: raw.clone(),
+            revisions: vec![IssueCommentRevisionView {
+                number: 1,
+                edited_by: raw.clone(),
+                edited_label: raw.clone(),
+                additions: 1,
+                deletions: 1,
+                truncated: false,
+                hunks: vec![DiffHunkView {
+                    header: raw.clone(),
+                    lines: vec![DiffLineView {
+                        kind_class: "add".to_string(),
+                        sign: "+".to_string(),
+                        old_line: String::new(),
+                        new_line: "1".to_string(),
+                        text: raw.clone(),
+                    }],
+                }],
+            }],
         }],
         can_modify: true,
         can_edit: true,
@@ -485,6 +508,29 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&issue_form, &raw, &escaped, "issue form page");
+
+    let comment_form = IssueCommentFormTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        number: 2,
+        comment_author: raw.clone(),
+        heading: raw.clone(),
+        action_url: raw.clone(),
+        cancel_url: raw.clone(),
+        body_value: raw.clone(),
+        error: Some(raw.clone()),
+        issues_url: raw.clone(),
+        issue_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&comment_form, &raw, &escaped, "issue comment form page");
 
     // Админка: логины, SSH/GPG-ключи, пути репозиториев, URL и ошибки зеркал.
     let gpg_key = GpgKeyInfo {

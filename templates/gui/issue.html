@@ -96,13 +96,58 @@
   <section class="issue-comments">
     <h2>Комментарии <span class="counter">{{ comments.len() }}</span></h2>
     {% for c in comments %}
-      <article class="issue-card issue-comment">
-        <div class="issue-card-head">
+      <article class="issue-card issue-comment" id="comment-{{ c.id }}">
+        <div class="issue-card-head issue-comment-head">
           <span class="mini-avatar">{{ c.author_initial }}</span>
           <strong>{{ c.author }}</strong>
           <span class="issue-card-date">{{ c.created_label }}</span>
+          {% if let Some(edited) = c.edited_label %}
+            <span class="comment-edited" title="Комментарий был изменён">{{ edited }}</span>
+          {% endif %}
+          {% if c.can_edit %}
+            <a class="btn btn-sm comment-edit-link" href="{{ c.edit_url }}">Редактировать</a>
+          {% endif %}
         </div>
         <div class="issue-card-body">{{ c.body }}</div>
+        {% if !c.revisions.is_empty() %}
+          <details class="comment-diff">
+            <summary class="comment-diff-tab">Diff изменений <span class="counter">{{ c.revisions.len() }}</span></summary>
+            <div class="comment-diff-body">
+              {% for r in c.revisions %}
+                <div class="comment-revision">
+                  <div class="comment-revision-head">
+                    <span>Изменение {{ r.number }}</span>
+                    <span>{{ r.edited_by }} · {{ r.edited_label }}</span>
+                    <span class="diff-stat">
+                      <span class="diff-stat-add">+{{ r.additions }}</span>
+                      <span class="diff-stat-del">−{{ r.deletions }}</span>
+                    </span>
+                  </div>
+                  {% if r.truncated %}
+                    <div class="diff-notice">Показаны первые строки diff.</div>
+                  {% endif %}
+                  {% if !r.hunks.is_empty() %}
+                    <div class="diff-body">
+                      {% for hunk in r.hunks %}
+                        <div class="diff-hunk">
+                          <div class="diff-hunk-header">{{ hunk.header }}</div>
+                          {% for line in hunk.lines %}
+                            <div class="diff-line diff-line-{{ line.kind_class }}">
+                              <span class="diff-lineno">{{ line.old_line }}</span>
+                              <span class="diff-lineno">{{ line.new_line }}</span>
+                              <span class="diff-sign">{{ line.sign }}</span>
+                              <span class="diff-text">{{ line.text }}</span>
+                            </div>
+                          {% endfor %}
+                        </div>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </div>
+              {% endfor %}
+            </div>
+          </details>
+        {% endif %}
       </article>
     {% endfor %}
   </section>

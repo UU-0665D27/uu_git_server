@@ -51,12 +51,27 @@ impl IssueCounts {
     }
 }
 
+/// Предыдущая версия комментария, сохранённая при редактировании.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueCommentRevision {
+    /// Текст комментария до этого изменения.
+    pub body: String,
+    pub edited_at: i64,
+    pub edited_by: String,
+}
+
 /// Комментарий к issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueComment {
+    /// Hex-строка BSON `ObjectId` комментария.
+    pub id: String,
     pub author: String,
     pub body: String,
     pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub edited_by: Option<String>,
+    /// Предыдущие версии текста в хронологическом порядке (старые сверху).
+    pub revisions: Vec<IssueCommentRevision>,
 }
 
 /// Краткая запись issue для списка (без текста и комментариев).
@@ -174,6 +189,30 @@ pub fn can_modify_issue(
             .any(|collaborator| collaborator == user)
 }
 
+/// Может ли пользователь редактировать комментарий к issue.
+///
+/// Разрешено автору комментария, владельцу репозитория, коллаборанту
+/// (сопровождающему) и администратору. Аноним и `public` права не имеют.
+#[must_use]
+pub fn can_edit_comment(
+    user: Option<&str>,
+    owner: &str,
+    collaborators: &[String],
+    comment_author: &str,
+    is_admin: bool,
+) -> bool {
+    can_modify_issue(user, owner, collaborators, comment_author, is_admin)
+}
+
+/// Разбирает hex-идентификатор комментария.
+#[must_use]
+pub fn parse_comment_id(raw: &str) -> Option<ObjectId> {
+    if raw.len() != 24 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    ObjectId::parse_str(raw).ok()
+}
+
 fn required_str<'a>(document: &'a Document, field: &str) -> anyhow::Result<&'a str> {
     document
         .get_str(field)
@@ -201,6 +240,26 @@ fn summary_from_document(document: &Document) -> anyhow::Result<IssueSummary> {
     })
 }
 
+fn comment_revisions_from_document(
+    comment: &Document,
+) -> anyhow::Result<Vec<IssueCommentRevision>> {
+    let Some(items) = comment.get_array("revisions").ok() else {
+        return Ok(Vec::new());
+    };
+    let mut revisions = Vec::with_capacity(items.len());
+    for item in items {
+        let Bson::Document(revision) = item else {
+            return Err(anyhow::anyhow!("Issue comment revision is not a document"));
+        };
+        revisions.push(IssueCommentRevision {
+            body: required_str(revision, "body")?.to_string(),
+            edited_at: required_i64(revision, "edited_at")?,
+            edited_by: required_str(revision, "edited_by")?.to_string(),
+        });
+    }
+    Ok(revisions)
+}
+
 fn comments_from_document(document: &Document) -> anyhow::Result<Vec<IssueComment>> {
     let Some(items) = document.get_array("comments").ok() else {
         return Ok(Vec::new());
@@ -210,10 +269,18 @@ fn comments_from_document(document: &Document) -> anyhow::Result<Vec<IssueCommen
         let Bson::Document(comment) = item else {
             return Err(anyhow::anyhow!("Issue comment is not a document"));
         };
+        let id = comment
+            .get_object_id("_id")
+            .map_err(|_| anyhow::anyhow!("Issue comment has invalid '_id' field"))?
+            .to_hex();
         comments.push(IssueComment {
+            id,
             author: required_str(comment, "author")?.to_string(),
             body: required_str(comment, "body")?.to_string(),
             created_at: required_i64(comment, "created_at")?,
+            edited_at: comment.get_i64("edited_at").ok(),
+            edited_by: comment.get_str("edited_by").ok().map(ToOwned::to_owned),
+            revisions: comment_revisions_from_document(comment)?,
         });
     }
     Ok(comments)
@@ -385,6 +452,57 @@ impl IssueManager {
                     "$push": { "comments": comment },
                     "$inc": { "comment_count": 1_i64 },
                     "$set": { "updated_at": now }
+                },
+            )
+            .await?;
+        Ok(result.matched_count > 0)
+    }
+
+    /// Редактирует комментарий, сохраняя предыдущий текст в истории.
+    ///
+    /// Возвращает `false`, если issue или комментарий не найден (либо текст уже
+    /// был изменён параллельно).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        comment_id: ObjectId,
+        old_body: &str,
+        new_body: &str,
+        editor: &str,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let revision = doc! {
+            "body": old_body,
+            "edited_at": now,
+            "edited_by": editor,
+        };
+        let result = self
+            .issues()
+            .update_one(
+                doc! {
+                    "owner": owner,
+                    "repo": repo,
+                    "number": number,
+                    "comments": {
+                        "$elemMatch": {
+                            "_id": comment_id,
+                            "body": old_body
+                        }
+                    }
+                },
+                doc! {
+                    "$set": {
+                        "comments.$.body": new_body,
+                        "comments.$.edited_at": now,
+                        "comments.$.edited_by": editor,
+                        "updated_at": now
+                    },
+                    "$push": {
+                        "comments.$.revisions": revision
+                    }
                 },
             )
             .await?;
@@ -572,6 +690,71 @@ mod tests {
             "public",
             false
         ));
+    }
+
+    #[test]
+    fn comment_edit_permissions() {
+        let collaborators = vec!["bob".to_string()];
+        assert!(can_edit_comment(
+            Some("carol"),
+            "alice",
+            &collaborators,
+            "carol",
+            false
+        ));
+        assert!(can_edit_comment(
+            Some("alice"),
+            "alice",
+            &collaborators,
+            "carol",
+            false
+        ));
+        assert!(can_edit_comment(
+            Some("bob"),
+            "alice",
+            &collaborators,
+            "carol",
+            false
+        ));
+        assert!(can_edit_comment(
+            Some("root"),
+            "alice",
+            &collaborators,
+            "carol",
+            true
+        ));
+        assert!(!can_edit_comment(
+            Some("dave"),
+            "alice",
+            &collaborators,
+            "carol",
+            false
+        ));
+        assert!(!can_edit_comment(
+            None,
+            "alice",
+            &collaborators,
+            "carol",
+            false
+        ));
+        assert!(!can_edit_comment(
+            Some("public"),
+            "alice",
+            &collaborators,
+            "public",
+            false
+        ));
+    }
+
+    #[test]
+    fn parses_comment_ids() {
+        let id = ObjectId::new();
+        let hex = id.to_hex();
+        assert_eq!(parse_comment_id(&hex), Some(id));
+        assert_eq!(parse_comment_id(""), None);
+        assert_eq!(parse_comment_id("abcd"), None);
+        assert_eq!(parse_comment_id(&"z".repeat(24)), None);
+        assert_eq!(parse_comment_id(&"a".repeat(25)), None);
     }
 
     #[test]

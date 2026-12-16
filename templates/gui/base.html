@@ -982,6 +982,59 @@
       line-height: 1.55;
     }
     .issue-comment { background: var(--subtle); }
+    .issue-comment-head { flex-wrap: wrap; }
+    .comment-edited {
+      color: var(--muted);
+      font-size: 12px;
+      border: 1px solid var(--border);
+      border-radius: 2em;
+      padding: 0 7px;
+      white-space: nowrap;
+    }
+    .comment-edit-link { margin-left: auto; }
+    .comment-diff {
+      margin-top: 12px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-muted);
+    }
+    .comment-diff-tab {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      list-style: none;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 8px;
+      background: var(--bg);
+    }
+    .comment-diff-tab::-webkit-details-marker { display: none; }
+    .comment-diff-tab::before { content: "▸"; }
+    .comment-diff[open] .comment-diff-tab::before { content: "▾"; }
+    .comment-diff-body { margin-top: 10px; }
+    .comment-revision {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      margin-bottom: 10px;
+      background: var(--bg);
+    }
+    .comment-revision-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      background: var(--subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .comment-revision-head .diff-stat { margin-left: auto; }
+    .comment-revision .diff-body { border: 0; border-radius: 0; }
     .issue-comments h2, .issue-comment-form h2 {
       display: flex;
       align-items: center;
