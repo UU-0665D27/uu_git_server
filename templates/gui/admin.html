@@ -31,6 +31,39 @@
   {% endif %}
 
   <section class="admin-card">
+    <h2>Новый репозиторий-зеркало</h2>
+    <p class="admin-muted" style="margin:0 0 12px">
+      Создаёт bare-репозиторий и сразу загружает upstream по ссылке.
+      Дальше зеркало обновляется по расписанию (или вручную); push в него запрещён.
+    </p>
+    <form class="admin-form" method="post" action="/admin/mirrors">
+      <div class="admin-inline">
+        <select class="select" name="owner" required aria-label="Владелец">
+          {% for u in users %}
+            <option value="{{ u.username }}">{{ u.username }}</option>
+          {% endfor %}
+        </select>
+        <input name="repo" placeholder="имя репозитория" required maxlength="100" autocomplete="off">
+        <input name="url" placeholder="https://example.com/owner/repo.git" required style="min-width:280px" autocomplete="off">
+      </div>
+      <div class="admin-inline" style="margin-top:8px">
+        <input name="username" placeholder="логин upstream (необязательно)" autocomplete="off">
+        <input name="password" type="password" placeholder="пароль или токен (необязательно)" autocomplete="new-password">
+        <input name="interval_minutes" type="number" min="1" placeholder="интервал, мин ({{ mirror_interval }})" style="min-width:190px">
+      </div>
+      <div class="admin-inline" style="margin-top:8px">
+        <label class="settings-checkbox">
+          <input type="checkbox" name="enabled" value="on" checked> обновлять по таймеру
+        </label>
+        <label class="settings-checkbox">
+          <input type="checkbox" name="sync_all_branches" value="on" checked> все ветки upstream
+        </label>
+        <button type="submit" class="btn btn-primary">Создать зеркало</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="admin-card">
     <h2>Новый пользователь</h2>
     <form class="admin-form" method="post" action="/admin/users">
       <div class="admin-inline">

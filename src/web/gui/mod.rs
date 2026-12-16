@@ -59,26 +59,7 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/settings", get(user_settings_page))
         .route("/settings/password", post(user_change_password))
         .merge(user_key_routes())
-        .route("/admin", get(admin_page))
-        .route("/admin/users", post(admin_create_user))
-        .route(
-            "/admin/users/{username}/password",
-            post(admin_reset_password),
-        )
-        .route("/admin/users/{username}/admin", post(admin_toggle_admin))
-        .route("/admin/users/{username}/keys", post(admin_add_key))
-        .route(
-            "/admin/users/{username}/keys/delete",
-            post(admin_remove_key),
-        )
-        .route(
-            "/admin/repos/{owner}/{repo}/delete",
-            post(admin_delete_repo),
-        )
-        .route(
-            "/admin/repos/{owner}/{repo}/mirror/sync",
-            post(admin_sync_mirror),
-        )
+        .merge(admin_routes())
         .route("/repo/{owner}/{repo}", get(repo_view))
         .route("/repo/{owner}/{repo}/commits", get(repo_commits))
         .route("/repo/{owner}/{repo}/commit/{rev}", get(repo_commit_view))
@@ -145,6 +126,31 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .with_state(config.clone());
 
     Ok(app)
+}
+
+fn admin_routes() -> Router<Config> {
+    Router::new()
+        .route("/admin", get(admin_page))
+        .route("/admin/users", post(admin_create_user))
+        .route(
+            "/admin/users/{username}/password",
+            post(admin_reset_password),
+        )
+        .route("/admin/users/{username}/admin", post(admin_toggle_admin))
+        .route("/admin/users/{username}/keys", post(admin_add_key))
+        .route(
+            "/admin/users/{username}/keys/delete",
+            post(admin_remove_key),
+        )
+        .route("/admin/mirrors", post(admin_create_mirror_repo))
+        .route(
+            "/admin/repos/{owner}/{repo}/delete",
+            post(admin_delete_repo),
+        )
+        .route(
+            "/admin/repos/{owner}/{repo}/mirror/sync",
+            post(admin_sync_mirror),
+        )
 }
 
 /// Extractor: требует активную сессию, иначе редиректит на /login
@@ -1725,6 +1731,20 @@ fn parse_mirror_interval(raw: Option<&str>) -> Result<Option<u64>, &'static str>
     Ok(Some(minutes))
 }
 
+fn validate_mirror_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim().to_string();
+    if url.is_empty() {
+        return Err("URL upstream обязателен".to_string());
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err("URL не должен содержать пробелов".to_string());
+    }
+    if let Err(e) = gix::url::parse(url.as_str()) {
+        return Err(format!("Не удалось разобрать URL: {e}"));
+    }
+    Ok(url)
+}
+
 async fn update_mirror_form(
     AuthUser(username): AuthUser,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
@@ -1735,26 +1755,10 @@ async fn update_mirror_form(
         return render_access_error(error);
     }
 
-    let url = form.url.trim().to_string();
-    if url.is_empty() {
-        return settings_redirect(&owner, &repo, None, Some("URL upstream обязателен"));
-    }
-    if url.chars().any(char::is_whitespace) {
-        return settings_redirect(
-            &owner,
-            &repo,
-            None,
-            Some("URL не должен содержать пробелов"),
-        );
-    }
-    if let Err(e) = gix::url::parse(url.as_str()) {
-        return settings_redirect(
-            &owner,
-            &repo,
-            None,
-            Some(&format!("Не удалось разобрать URL: {e}")),
-        );
-    }
+    let url = match validate_mirror_url(&form.url) {
+        Ok(url) => url,
+        Err(message) => return settings_redirect(&owner, &repo, None, Some(&message)),
+    };
     let interval_minutes = match parse_mirror_interval(form.interval_minutes.as_deref()) {
         Ok(interval) => interval,
         Err(message) => return settings_redirect(&owner, &repo, None, Some(message)),
@@ -2909,6 +2913,134 @@ async fn admin_remove_gpg_key(
     }
 }
 
+#[derive(Deserialize)]
+struct CreateMirrorRepoForm {
+    owner: String,
+    repo: String,
+    url: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    interval_minutes: Option<String>,
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    sync_all_branches: Option<String>,
+}
+
+async fn validate_new_mirror_target(owner: &str, repo: &str) -> Result<(String, String), String> {
+    let owner = owner.trim();
+    if !is_valid_username(owner) || owner == "public" {
+        return Err("Недопустимое имя владельца".to_string());
+    }
+    let repo = repo.trim();
+    if !is_valid_repo_name(repo) {
+        return Err(
+            "Имя репозитория должно содержать только латинские буквы, цифры, '-', '_' и '.'"
+                .to_string(),
+        );
+    }
+    match User::load(&crate::db::get(), owner).await {
+        Ok(Some(_)) => Ok((owner.to_string(), repo.to_string())),
+        Ok(None) => Err("Пользователь-владелец не найден".to_string()),
+        Err(e) => {
+            warn!("Failed to check mirror owner '{owner}': {e}");
+            Err("Не удалось проверить владельца".to_string())
+        }
+    }
+}
+
+fn build_mirror_config_from_form(form: &CreateMirrorRepoForm) -> Result<MirrorConfig, String> {
+    let url = validate_mirror_url(&form.url)?;
+    let interval_minutes = parse_mirror_interval(form.interval_minutes.as_deref())?;
+    Ok(MirrorConfig {
+        url,
+        username: form.username.trim().to_string(),
+        password: form.password.clone(),
+        enabled: form.enabled.is_some(),
+        sync_all_branches: form.sync_all_branches.is_some(),
+        branches: Vec::new(),
+        interval_minutes,
+        last_sync_at: None,
+        last_result: None,
+        last_error: None,
+    })
+}
+
+async fn admin_create_mirror_repo(
+    AuthUser(admin): AuthUser,
+    State(config): State<Config>,
+    Form(form): Form<CreateMirrorRepoForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    let (owner, repo) = match validate_new_mirror_target(&form.owner, &form.repo).await {
+        Ok(target) => target,
+        Err(message) => return admin_redirect(None, Some(&message)),
+    };
+    let mirror = match build_mirror_config_from_form(&form) {
+        Ok(mirror) => mirror,
+        Err(message) => return admin_redirect(None, Some(&message)),
+    };
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    if repo_exists(&config, &owner, &repo) {
+        return admin_redirect(
+            None,
+            Some(&format!("Репозиторий {owner}/{repo} уже существует")),
+        );
+    }
+    match metadata_mgr.has_metadata(&owner, &repo).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return admin_redirect(
+                None,
+                Some(&format!("Репозиторий {owner}/{repo} уже существует")),
+            );
+        }
+        Err(e) => {
+            warn!("Failed to check metadata for {owner}/{repo}: {e}");
+            return admin_redirect(None, Some("Не удалось проверить метаданные репозитория"));
+        }
+    }
+
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    if let Err(e) = create_bare_repo(&repo_path) {
+        warn!("Failed to create mirror repository {owner}/{repo}: {e}");
+        return admin_redirect(None, Some("Не удалось создать каталог репозитория"));
+    }
+    if let Err(e) = metadata_mgr.set_mirror(&owner, &repo, &mirror).await {
+        warn!("Failed to save mirror settings for {owner}/{repo}: {e}");
+        if let Err(error) = std::fs::remove_dir_all(&repo_path) {
+            warn!("Failed to clean up {owner}/{repo} after metadata error: {error}");
+        }
+        let _ = metadata_mgr.delete_metadata(&owner, &repo).await;
+        return admin_redirect(None, Some("Не удалось сохранить настройки зеркала"));
+    }
+    info!(
+        "Created mirror repository {owner}/{repo} from {}",
+        mirror.url
+    );
+
+    match mirror::sync_now(&config.general.repos_base, &owner, &repo).await {
+        Ok(summary) => admin_redirect(
+            Some(&format!(
+                "Зеркало {owner}/{repo} создано и синхронизировано: {summary}"
+            )),
+            None,
+        ),
+        Err(e) => admin_redirect(
+            None,
+            Some(&format!(
+                "Зеркало {owner}/{repo} создано, но синхронизация не удалась: {e:#}"
+            )),
+        ),
+    }
+}
+
 async fn admin_delete_repo(
     AuthUser(admin): AuthUser,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
@@ -2955,6 +3087,36 @@ async fn admin_sync_mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_mirror_url_and_interval_for_new_mirror() {
+        let form = CreateMirrorRepoForm {
+            owner: "alice".to_string(),
+            repo: "mirror".to_string(),
+            url: " https://example.com/owner/repo.git ".to_string(),
+            username: " user ".to_string(),
+            password: "secret".to_string(),
+            interval_minutes: Some("15".to_string()),
+            enabled: Some("on".to_string()),
+            sync_all_branches: Some("on".to_string()),
+        };
+        let mirror = build_mirror_config_from_form(&form).unwrap();
+        assert_eq!(mirror.url, "https://example.com/owner/repo.git");
+        assert_eq!(mirror.username, "user");
+        assert_eq!(mirror.password, "secret");
+        assert_eq!(mirror.interval_minutes, Some(15));
+        assert!(mirror.enabled);
+        assert!(mirror.sync_all_branches);
+
+        let mut bad_url = form;
+        bad_url.url = "https://example.com/bad url".to_string();
+        assert!(build_mirror_config_from_form(&bad_url).is_err());
+        bad_url.url = String::new();
+        assert!(build_mirror_config_from_form(&bad_url).is_err());
+        bad_url.url = "https://example.com/repo.git".to_string();
+        bad_url.interval_minutes = Some("0".to_string());
+        assert!(build_mirror_config_from_form(&bad_url).is_err());
+    }
 
     #[test]
     fn parses_tree_paths_and_rejects_traversal() {
