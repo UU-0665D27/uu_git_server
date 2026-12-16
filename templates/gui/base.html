@@ -307,7 +307,12 @@
     .settings-form { margin-top: 16px; }
     .settings-field { margin-bottom: 12px; }
     .settings-field label { display: block; font-weight: 600; margin-bottom: 4px; font-size: 13px; }
-    .settings-field input { width: 100%; }
+    .settings-field input, .settings-field textarea { width: 100%; }
+    .settings-field textarea {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      resize: vertical;
+    }
     .settings-checkbox {
       display: flex;
       align-items: center;
@@ -349,6 +354,26 @@
     }
     .admin-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .admin-muted { color: var(--muted); font-size: 12px; }
+    .admin-gpg-form { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+    .admin-gpg-form textarea {
+      width: 100%;
+      min-width: 220px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      resize: vertical;
+    }
+    .gpg-key-list { list-style: none; margin: 8px 0 0; padding: 0; }
+    .gpg-key-item {
+      padding: 8px 10px;
+      margin-bottom: 6px;
+      border: 1px solid var(--border-muted);
+      border-radius: 6px;
+    }
+    .gpg-key-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .gpg-fingerprint { font-size: 12px; word-break: break-word; }
+    .gpg-key-uids { margin-top: 4px; font-size: 13px; }
+    .gpg-key-list-compact .gpg-key-item { padding: 6px; }
+    .gpg-key-list-compact .gpg-fingerprint { font-size: 11px; }
 
     .repo-page { max-width: 1280px; margin: 0 auto; padding: 24px 24px 72px; }
     .repo-head {
@@ -610,6 +635,10 @@
       white-space: nowrap;
     }
     .badge-muted { background: var(--subtle); }
+    .badge-valid { color: #1a7f37; border-color: rgba(31, 136, 61, 0.4); background: #dafbe1; }
+    .badge-invalid { color: #cf222e; border-color: rgba(207, 34, 46, 0.4); background: #ffebe9; }
+    .badge-unknown { color: #9a6700; border-color: rgba(154, 103, 0, 0.4); background: #fff8c5; }
+    .commit-signature { margin-left: 6px; }
     .repo-meta {
       display: flex;
       flex-wrap: wrap;

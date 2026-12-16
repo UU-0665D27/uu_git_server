@@ -38,6 +38,7 @@
       <a class="settings-nav-item active" href="#profile">Профиль</a>
       <a class="settings-nav-item" href="#password">Пароль</a>
       <a class="settings-nav-item" href="#keys">SSH-ключи</a>
+      <a class="settings-nav-item" href="#gpg-keys">GPG-ключи</a>
     </aside>
 
     <main class="settings-main">
@@ -105,6 +106,56 @@
           </div>
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary">Добавить ключ</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="gpg-keys" class="settings-section">
+        <h2>GPG-ключи</h2>
+        <p class="settings-hint">
+          Публичные GPG-ключи используются для проверки подписей коммитов в истории.
+          Принимается ASCII-armored публичный ключ (-----BEGIN PGP PUBLIC KEY BLOCK-----).
+        </p>
+        {% if gpg_keys.is_empty() %}
+          <p class="settings-hint">GPG-ключей пока нет.</p>
+        {% else %}
+          <ul class="gpg-key-list">
+            {% for key in gpg_keys %}
+            <li class="gpg-key-item">
+              <div class="gpg-key-head">
+                <code class="gpg-fingerprint">{{ key.fingerprint }}</code>
+                <span class="badge badge-muted">{{ key.algorithm }}</span>
+                <form class="admin-inline" method="post" action="/settings/gpg-keys/delete">
+                  <input type="hidden" name="fingerprint" value="{{ key.fingerprint_hex }}">
+                  <button type="submit" class="btn btn-sm">Удалить</button>
+                </form>
+              </div>
+              {% if !key.user_ids.is_empty() %}
+                <div class="gpg-key-uids">
+                  {% for uid in key.user_ids %}
+                    <div>{{ uid }}</div>
+                  {% endfor %}
+                </div>
+              {% endif %}
+              <div class="admin-muted">
+                Создан: {{ key.created }}
+                {% if let Some(expires) = key.expires %}
+                  · действует до: {{ expires }}
+                {% else %}
+                  · бессрочный
+                {% endif %}
+              </div>
+            </li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        <form class="settings-form" method="post" action="/settings/gpg-keys" autocomplete="off">
+          <div class="settings-field">
+            <label for="gpg-key">Добавить GPG-ключ</label>
+            <textarea id="gpg-key" name="gpg_key" rows="7" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" required></textarea>
+          </div>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary">Добавить GPG-ключ</button>
           </div>
         </form>
       </section>

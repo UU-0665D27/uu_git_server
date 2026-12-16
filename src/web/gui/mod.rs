@@ -6,6 +6,7 @@ use crate::{
     auth::User,
     config::Config,
     git::create_bare_repo::create_bare_repo,
+    gpg::{GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
     mirror,
     repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
     validate::{is_valid_repo_name, is_valid_username},
@@ -17,10 +18,10 @@ use crate::{
         session_store::MongoSessionStore,
         templates::{
             AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
-            Breadcrumb, CommitEntryView, CommitsTemplate, DashboardTemplate, ErrorTemplate,
-            FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500,
-            RepoEntry, RepoViewTemplate, SettingsTemplate, UpstreamBranchView,
-            UserSettingsTemplate, format_updated_label,
+            Breadcrumb, CommitEntryView, CommitSignatureView, CommitsTemplate, DashboardTemplate,
+            ErrorTemplate, FileEntryView, LanguageView, LoginTemplate, MirrorView,
+            RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+            UpstreamBranchView, UserSettingsTemplate, format_updated_label,
         },
     },
 };
@@ -57,8 +58,7 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/repos", post(create_repo))
         .route("/settings", get(user_settings_page))
         .route("/settings/password", post(user_change_password))
-        .route("/settings/keys", post(user_add_key))
-        .route("/settings/keys/delete", post(user_remove_key))
+        .merge(user_key_routes())
         .route("/admin", get(admin_page))
         .route("/admin/users", post(admin_create_user))
         .route(
@@ -1208,12 +1208,60 @@ fn render_branch_not_found() -> Response {
     )
 }
 
-fn commit_entry_view(owner: &str, repo: &str, commit: CommitSummary) -> CommitEntryView {
+fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
+    match status {
+        SignatureStatus::Valid {
+            owner,
+            fingerprint,
+            uid,
+        } => {
+            let detail = uid.map_or_else(
+                || format!("{owner} · {fingerprint}"),
+                |uid| format!("{owner} · {uid} · {fingerprint}"),
+            );
+            CommitSignatureView {
+                is_valid: true,
+                is_unknown: false,
+                label: "подпись верна".to_string(),
+                detail,
+            }
+        }
+        SignatureStatus::Unknown { signer } => {
+            let detail = signer.map_or_else(
+                || "ключ подписи не найден среди GPG-ключей пользователей".to_string(),
+                |signer| format!("ключ {signer} не найден среди GPG-ключей пользователей"),
+            );
+            CommitSignatureView {
+                is_valid: false,
+                is_unknown: true,
+                label: "подпись неизвестна".to_string(),
+                detail,
+            }
+        }
+        SignatureStatus::Invalid { reason } => CommitSignatureView {
+            is_valid: false,
+            is_unknown: false,
+            label: "подпись неверна".to_string(),
+            detail: reason,
+        },
+    }
+}
+
+fn commit_entry_view(
+    owner: &str,
+    repo: &str,
+    commit: CommitSummary,
+    keyring: &KeyRing,
+) -> CommitEntryView {
     let summary = if commit.summary.is_empty() {
         "(без сообщения)".to_string()
     } else {
         commit.summary
     };
+    let signature = commit
+        .signature
+        .as_ref()
+        .map(|signature| commit_signature_view(keyring.verify(signature)));
     let full_message = commit.message.contains('\n').then_some(commit.message);
     CommitEntryView {
         short_id: commit.short_id,
@@ -1223,6 +1271,7 @@ fn commit_entry_view(owner: &str, repo: &str, commit: CommitSummary) -> CommitEn
         date_label: commit.date_label,
         is_merge: commit.is_merge,
         url: format!("/repo/{owner}/{repo}/commit/{}", commit.id),
+        signature,
     }
 }
 
@@ -1270,10 +1319,21 @@ async fn render_repo_commits(
     let current_branch = view.branch;
     let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
     let empty = current_branch.is_none();
+    let keyring = if view.commits.iter().any(|commit| commit.signature.is_some()) {
+        match User::list_all(&crate::db::get()).await {
+            Ok(users) => KeyRing::from_users(&users),
+            Err(e) => {
+                warn!("Failed to load GPG keys for commit signature verification: {e}");
+                KeyRing::default()
+            }
+        }
+    } else {
+        KeyRing::default()
+    };
     let commits = view
         .commits
         .into_iter()
-        .map(|commit| commit_entry_view(owner, repo, commit))
+        .map(|commit| commit_entry_view(owner, repo, commit, &keyring))
         .collect();
     let prev_url = view.has_prev.then(|| {
         branch_url(
@@ -2135,6 +2195,20 @@ struct UserSettingsQuery {
     err: Option<String>,
 }
 
+/// Маршруты управления SSH/GPG-ключами пользователя и админом.
+fn user_key_routes() -> Router<Config> {
+    Router::new()
+        .route("/settings/keys", post(user_add_key))
+        .route("/settings/keys/delete", post(user_remove_key))
+        .route("/settings/gpg-keys", post(user_add_gpg_key))
+        .route("/settings/gpg-keys/delete", post(user_remove_gpg_key))
+        .route("/admin/users/{username}/gpg-keys", post(admin_add_gpg_key))
+        .route(
+            "/admin/users/{username}/gpg-keys/delete",
+            post(admin_remove_gpg_key),
+        )
+}
+
 fn user_settings_redirect(msg: Option<&str>, err: Option<&str>) -> Response {
     let mut url = String::from("/settings");
     if let Some(msg) = msg {
@@ -2177,6 +2251,7 @@ async fn user_settings_page(
             avatar_initial: avatar_initial(Some(&username)),
             is_admin: user.is_admin,
             public_keys: user.public_keys,
+            gpg_keys: gpg_key_views(&user.gpg_keys),
             user: username,
             message: query.msg.filter(|message| !message.is_empty()),
             error: query.err.filter(|error| !error.is_empty()),
@@ -2184,6 +2259,18 @@ async fn user_settings_page(
         .render_or_500(),
     )
     .into_response()
+}
+
+fn gpg_key_views(keys: &[String]) -> Vec<GpgKeyInfo> {
+    keys.iter()
+        .filter_map(|raw| match parse_public_key(raw) {
+            Ok(parsed) => Some(parsed.info),
+            Err(e) => {
+                warn!("Skipping unreadable stored GPG key: {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -2254,6 +2341,45 @@ async fn user_remove_key(
         Err(e) => {
             warn!("Failed to remove SSH key for '{username}': {e}");
             user_settings_redirect(None, Some("Не удалось удалить SSH-ключ"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GpgKeyForm {
+    gpg_key: String,
+}
+
+#[derive(Deserialize)]
+struct GpgKeyFingerprintForm {
+    fingerprint: String,
+}
+
+async fn user_add_gpg_key(AuthUser(username): AuthUser, Form(form): Form<GpgKeyForm>) -> Response {
+    let parsed = match parse_public_key(&form.gpg_key) {
+        Ok(parsed) => parsed,
+        Err(e) => return user_settings_redirect(None, Some(&format!("Неверный GPG-ключ: {e}"))),
+    };
+    match User::add_gpg_key(&crate::db::get(), &username, &parsed.armored).await {
+        Ok(true) => user_settings_redirect(Some("GPG-ключ добавлен"), None),
+        Ok(false) => user_settings_redirect(None, Some("Этот GPG-ключ уже добавлен")),
+        Err(e) => {
+            warn!("Failed to add GPG key for '{username}': {e}");
+            user_settings_redirect(None, Some("Не удалось добавить GPG-ключ"))
+        }
+    }
+}
+
+async fn user_remove_gpg_key(
+    AuthUser(username): AuthUser,
+    Form(form): Form<GpgKeyFingerprintForm>,
+) -> Response {
+    match User::remove_gpg_key(&crate::db::get(), &username, &form.fingerprint).await {
+        Ok(true) => user_settings_redirect(Some("GPG-ключ удалён"), None),
+        Ok(false) => user_settings_redirect(None, Some("GPG-ключ не найден")),
+        Err(e) => {
+            warn!("Failed to remove GPG key for '{username}': {e}");
+            user_settings_redirect(None, Some("Не удалось удалить GPG-ключ"))
         }
     }
 }
@@ -2351,6 +2477,7 @@ async fn admin_page(
         .into_iter()
         .map(|user| AdminUserView {
             is_self: user.username == username,
+            gpg_keys: gpg_key_views(&user.gpg_keys),
             username: user.username,
             is_admin: user.is_admin,
             public_keys: user.public_keys,
@@ -2532,6 +2659,52 @@ async fn admin_remove_key(
         Err(e) => {
             warn!("Failed to remove SSH key for '{username}': {e}");
             admin_redirect(None, Some("Не удалось удалить SSH-ключ"))
+        }
+    }
+}
+
+async fn admin_add_gpg_key(
+    AuthUser(admin): AuthUser,
+    AxumPath(username): AxumPath<String>,
+    Form(form): Form<GpgKeyForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    let parsed = match parse_public_key(&form.gpg_key) {
+        Ok(parsed) => parsed,
+        Err(e) => return admin_redirect(None, Some(&format!("Неверный GPG-ключ: {e}"))),
+    };
+    match User::add_gpg_key(&crate::db::get(), &username, &parsed.armored).await {
+        Ok(true) => admin_redirect(
+            Some(&format!("GPG-ключ добавлен пользователю {username}")),
+            None,
+        ),
+        Ok(false) => admin_redirect(None, Some("Этот GPG-ключ уже добавлен")),
+        Err(e) => {
+            warn!("Failed to add GPG key for '{username}': {e}");
+            admin_redirect(None, Some("Не удалось добавить GPG-ключ"))
+        }
+    }
+}
+
+async fn admin_remove_gpg_key(
+    AuthUser(admin): AuthUser,
+    AxumPath(username): AxumPath<String>,
+    Form(form): Form<GpgKeyFingerprintForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    match User::remove_gpg_key(&crate::db::get(), &username, &form.fingerprint).await {
+        Ok(true) => admin_redirect(
+            Some(&format!("GPG-ключ удалён у пользователя {username}")),
+            None,
+        ),
+        Ok(false) => admin_redirect(None, Some("GPG-ключ не найден")),
+        Err(e) => {
+            warn!("Failed to remove GPG key for '{username}': {e}");
+            admin_redirect(None, Some("Не удалось удалить GPG-ключ"))
         }
     }
 }

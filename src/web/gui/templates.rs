@@ -1,3 +1,4 @@
+use crate::gpg::GpgKeyInfo;
 use askama::Template;
 
 #[derive(Template)]
@@ -130,6 +131,15 @@ pub struct BlobTemplate {
     pub ssh_url: String,
 }
 
+/// Статус GPG-подписи коммита для списка истории.
+#[derive(Clone)]
+pub struct CommitSignatureView {
+    pub is_valid: bool,
+    pub is_unknown: bool,
+    pub label: String,
+    pub detail: String,
+}
+
 /// Коммит в списке истории.
 #[derive(Clone)]
 pub struct CommitEntryView {
@@ -141,6 +151,7 @@ pub struct CommitEntryView {
     pub date_label: String,
     pub is_merge: bool,
     pub url: String,
+    pub signature: Option<CommitSignatureView>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -215,6 +226,7 @@ pub struct AdminUserView {
     pub username: String,
     pub is_admin: bool,
     pub public_keys: Vec<String>,
+    pub gpg_keys: Vec<GpgKeyInfo>,
     pub is_self: bool,
 }
 
@@ -254,6 +266,7 @@ pub struct UserSettingsTemplate {
     pub avatar_initial: String,
     pub is_admin: bool,
     pub public_keys: Vec<String>,
+    pub gpg_keys: Vec<GpgKeyInfo>,
     pub message: Option<String>,
     pub error: Option<String>,
 }
@@ -641,6 +654,12 @@ mod tests {
                 date_label: payload.to_string(),
                 is_merge: true,
                 url: payload.to_string(),
+                signature: Some(CommitSignatureView {
+                    is_valid: false,
+                    is_unknown: true,
+                    label: payload.to_string(),
+                    detail: payload.to_string(),
+                }),
             }],
             empty: false,
             prev_url: Some(payload.to_string()),
@@ -668,6 +687,7 @@ mod tests {
                 username: payload.to_string(),
                 is_admin: true,
                 public_keys: vec![payload.to_string()],
+                gpg_keys: vec![gpg_key_info(payload)],
                 is_self: false,
             }],
             repos: vec![AdminRepoView {
@@ -701,6 +721,7 @@ mod tests {
             avatar_initial: "A".to_string(),
             is_admin: true,
             public_keys: vec![payload.to_string()],
+            gpg_keys: vec![gpg_key_info(payload)],
             message: Some(payload.to_string()),
             error: Some(payload.to_string()),
         }
@@ -709,5 +730,17 @@ mod tests {
         assert!(!page.contains(payload));
         assert!(page.contains("action=\"/settings/password\""));
         assert!(page.contains("action=\"/settings/keys/delete\""));
+        assert!(page.contains("action=\"/settings/gpg-keys/delete\""));
+    }
+
+    fn gpg_key_info(payload: &str) -> GpgKeyInfo {
+        GpgKeyInfo {
+            fingerprint: payload.to_string(),
+            fingerprint_hex: payload.to_string(),
+            user_ids: vec![payload.to_string()],
+            algorithm: payload.to_string(),
+            created: payload.to_string(),
+            expires: Some(payload.to_string()),
+        }
     }
 }

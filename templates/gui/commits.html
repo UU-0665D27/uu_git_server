@@ -84,7 +84,12 @@
                 {{ c.summary }}
                 {% if c.is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
               </span>
-              <span class="commit-sub">{{ c.author }} · {{ c.date_label }}</span>
+              <span class="commit-sub">
+                {{ c.author }} · {{ c.date_label }}
+                {% if let Some(sig) = c.signature %}
+                  <span class="badge commit-signature{% if sig.is_valid %} badge-valid{% else if sig.is_unknown %} badge-unknown{% else %} badge-invalid{% endif %}" title="{{ sig.detail }}">{{ sig.label }}</span>
+                {% endif %}
+              </span>
             </a>
             <a class="commit-hash" href="{{ c.url }}">{{ c.short_id }}</a>
           </div>

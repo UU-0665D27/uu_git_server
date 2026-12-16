@@ -53,6 +53,7 @@
           <th>Роль</th>
           <th>Пароль</th>
           <th>SSH-ключи</th>
+          <th>GPG-ключи</th>
         </tr>
       </thead>
       <tbody>
@@ -100,6 +101,43 @@
             <form class="admin-inline" method="post" action="/admin/users/{{ u.username }}/keys">
               <input name="public_key" placeholder="ssh-ed25519 AAAA..." required autocomplete="off">
               <button type="submit" class="btn btn-sm">Добавить ключ</button>
+            </form>
+          </td>
+          <td>
+            {% if u.gpg_keys.is_empty() %}
+              <div class="admin-muted">нет ключей</div>
+            {% endif %}
+            <ul class="gpg-key-list gpg-key-list-compact">
+              {% for key in u.gpg_keys %}
+              <li class="gpg-key-item">
+                <div class="gpg-key-head">
+                  <code class="gpg-fingerprint">{{ key.fingerprint }}</code>
+                  <form class="admin-inline" method="post" action="/admin/users/{{ u.username }}/gpg-keys/delete">
+                    <input type="hidden" name="fingerprint" value="{{ key.fingerprint_hex }}">
+                    <button type="submit" class="btn btn-sm">Удалить</button>
+                  </form>
+                </div>
+                {% if !key.user_ids.is_empty() %}
+                  <div class="gpg-key-uids">
+                    {% for uid in key.user_ids %}
+                      <div>{{ uid }}</div>
+                    {% endfor %}
+                  </div>
+                {% endif %}
+                <div class="admin-muted">
+                  {{ key.algorithm }} · создан: {{ key.created }}
+                  {% if let Some(expires) = key.expires %}
+                    · действует до: {{ expires }}
+                  {% else %}
+                    · бессрочный
+                  {% endif %}
+                </div>
+              </li>
+              {% endfor %}
+            </ul>
+            <form class="admin-gpg-form" method="post" action="/admin/users/{{ u.username }}/gpg-keys">
+              <textarea name="gpg_key" rows="3" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" required></textarea>
+              <button type="submit" class="btn btn-sm">Добавить GPG</button>
             </form>
           </td>
         </tr>

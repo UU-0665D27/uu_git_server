@@ -19,6 +19,9 @@ pub struct User {
     /// Список публичных SSH-ключей в формате OpenSSH (например "ssh-ed25519 AAAA...")
     #[serde(default)]
     pub public_keys: Vec<String>,
+    /// Список публичных GPG-ключей в ASCII-armored формате.
+    #[serde(default)]
+    pub gpg_keys: Vec<String>,
     /// Администратор может управлять всеми пользователями и репозиториями.
     #[serde(default)]
     pub is_admin: bool,
@@ -65,6 +68,7 @@ impl User {
             username: username.to_string(),
             password_hash,
             public_keys: Vec::new(),
+            gpg_keys: Vec::new(),
             is_admin,
         };
 
@@ -155,6 +159,68 @@ impl User {
             anyhow::bail!("User '{username}' not found");
         }
         Ok(())
+    }
+
+    /// Добавляет публичный GPG-ключ. Возвращает `false`, если ключ с тем же
+    /// fingerprint уже сохранён у пользователя.
+    pub async fn add_gpg_key(
+        db: &Database,
+        username: &str,
+        armored_key: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(user) = Self::load(db, username).await? else {
+            anyhow::bail!("User '{username}' not found");
+        };
+        let new_fingerprint = crate::gpg::parse_public_key(armored_key)
+            .map_err(anyhow::Error::msg)?
+            .info
+            .fingerprint_hex;
+        let already_exists = user.gpg_keys.iter().any(|stored| {
+            crate::gpg::parse_public_key(stored)
+                .is_ok_and(|parsed| parsed.info.fingerprint_hex == new_fingerprint)
+        });
+        if already_exists {
+            return Ok(false);
+        }
+        let result = crate::db::users_collection(db)
+            .update_one(
+                mongodb::bson::doc! { "_id": username },
+                mongodb::bson::doc! { "$addToSet": { "gpg_keys": armored_key } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            anyhow::bail!("User '{username}' not found");
+        }
+        Ok(true)
+    }
+
+    /// Удаляет GPG-ключ пользователя по fingerprint (нижний регистр без пробелов).
+    /// Возвращает `false`, если ключ не найден.
+    pub async fn remove_gpg_key(
+        db: &Database,
+        username: &str,
+        fingerprint_hex: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(user) = Self::load(db, username).await? else {
+            anyhow::bail!("User '{username}' not found");
+        };
+        let target = fingerprint_hex.trim().to_ascii_lowercase();
+        let Some(stored) = user.gpg_keys.into_iter().find(|stored| {
+            crate::gpg::parse_public_key(stored)
+                .is_ok_and(|parsed| parsed.info.fingerprint_hex == target)
+        }) else {
+            return Ok(false);
+        };
+        let result = crate::db::users_collection(db)
+            .update_one(
+                mongodb::bson::doc! { "_id": username },
+                mongodb::bson::doc! { "$pull": { "gpg_keys": stored } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            anyhow::bail!("User '{username}' not found");
+        }
+        Ok(true)
     }
 
     /// Проверяет, является ли пользователь администратором.
@@ -477,6 +543,7 @@ mod tests {
                 .unwrap()
                 .to_string(),
             public_keys: Vec::new(),
+            gpg_keys: Vec::new(),
             is_admin: false,
         };
         assert!(User::verify_password(Some(&user), "correct-password"));

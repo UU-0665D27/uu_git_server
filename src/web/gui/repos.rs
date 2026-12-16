@@ -1,3 +1,4 @@
+use crate::gpg::CommitSignature;
 use gix::{bstr::ByteSlice, objs::tree::EntryKind};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
@@ -411,6 +412,8 @@ pub struct CommitSummary {
     pub author: String,
     pub date_label: String,
     pub is_merge: bool,
+    /// GPG-подпись коммита, если она присутствует в заголовках.
+    pub signature: Option<CommitSignature>,
 }
 
 /// История коммитов выбранной ветки (постранично).
@@ -725,6 +728,13 @@ pub fn history_view(
         let date_label = commit
             .time()
             .map_or_else(|_| String::new(), format_commit_date);
+        let signature = commit
+            .signature()
+            .map_err(git_error)?
+            .map(|(armor, signed_data)| CommitSignature {
+                armor: armor.to_str_lossy().into_owned(),
+                signed_data: signed_data.to_bstring().into(),
+            });
         commits.push(CommitSummary {
             id: commit.id.to_string(),
             short_id,
@@ -733,6 +743,7 @@ pub fn history_view(
             author: author_name,
             date_label,
             is_merge: commit.parent_ids().count() > 1,
+            signature,
         });
     }
 
@@ -966,6 +977,7 @@ mod tests {
         assert_eq!(page1.commits[0].message, "second\n\nbody line");
         assert_eq!(page1.commits[0].author, "Tester");
         assert_eq!(page1.commits[0].date_label, "1970-01-01 00:03:20 +0000");
+        assert!(page1.commits[0].signature.is_none());
         assert!(!page1.has_prev);
         assert!(page1.has_next);
 

@@ -2,11 +2,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
+use uu_git_server::gpg::GpgKeyInfo;
 use uu_git_server::web::gui::templates::{
     AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView, Breadcrumb,
-    CommitEntryView, CommitsTemplate, DashboardTemplate, ErrorTemplate, FileEntryView,
-    LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry,
-    RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
+    CommitEntryView, CommitSignatureView, CommitsTemplate, DashboardTemplate, ErrorTemplate,
+    FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500,
+    RepoEntry, RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -276,6 +277,12 @@ fuzz_target!(|data: &[u8]| {
             date_label: raw.clone(),
             is_merge: true,
             url: raw.clone(),
+            signature: Some(CommitSignatureView {
+                is_valid: true,
+                is_unknown: false,
+                label: raw.clone(),
+                detail: raw.clone(),
+            }),
         }],
         empty: false,
         prev_url: Some(raw.clone()),
@@ -286,7 +293,15 @@ fuzz_target!(|data: &[u8]| {
     .render_or_500();
     assert_escaped(&commits, &raw, &escaped, "commits page");
 
-    // Админка: логины, SSH-ключи, пути репозиториев, URL и ошибки зеркал.
+    // Админка: логины, SSH/GPG-ключи, пути репозиториев, URL и ошибки зеркал.
+    let gpg_key = GpgKeyInfo {
+        fingerprint: raw.clone(),
+        fingerprint_hex: raw.clone(),
+        user_ids: vec![raw.clone()],
+        algorithm: raw.clone(),
+        created: raw.clone(),
+        expires: Some(raw.clone()),
+    };
     let admin = AdminTemplate {
         user: raw.clone(),
         avatar_initial: raw.clone(),
@@ -294,6 +309,7 @@ fuzz_target!(|data: &[u8]| {
             username: raw.clone(),
             is_admin: true,
             public_keys: vec![raw.clone()],
+            gpg_keys: vec![gpg_key.clone()],
             is_self: false,
         }],
         repos: vec![AdminRepoView {
@@ -316,12 +332,13 @@ fuzz_target!(|data: &[u8]| {
     .render_or_500();
     assert_escaped(&admin, &raw, &escaped, "admin page");
 
-    // Личные настройки: логин, ключи, сообщения.
+    // Личные настройки: логин, SSH/GPG-ключи, сообщения.
     let user_settings = UserSettingsTemplate {
         user: raw.clone(),
         avatar_initial: raw.clone(),
         is_admin: true,
         public_keys: vec![raw.clone()],
+        gpg_keys: vec![gpg_key],
         message: Some(raw.clone()),
         error: Some(raw.clone()),
     }
