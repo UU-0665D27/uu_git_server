@@ -9,10 +9,15 @@ use crate::{
     git::create_bare_repo::create_bare_repo,
     gpg::{GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
     issues::{
-        Issue, IssueComment, IssueManager, IssueState, can_edit_comment, can_modify_issue,
+        Issue, IssueComment, IssueManager, IssueState, can_edit_comment_as, can_modify_issue_as,
         parse_comment_id, validate_comment_body, validate_issue_fields,
     },
     mirror,
+    organizations::{
+        OrgRole, Organization, OrganizationManager, find_owner_conflict, is_organization_member,
+        is_owner_manager, resolve_owner_name, validate_avatar_url, validate_description,
+        validate_display_name, validate_organization_name,
+    },
     repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
@@ -22,15 +27,17 @@ use crate::{
         },
         session_store::MongoSessionStore,
         templates::{
-            AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
-            Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView,
-            CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView,
-            DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
-            IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate,
-            IssueTabView, IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate, MirrorView,
-            RegisterTemplate, RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate,
-            SettingsTemplate, UpstreamBranchView, UserSettingsTemplate, format_time_label,
-            format_updated_label,
+            AdminOrgView, AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate,
+            BranchOptionView, Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView,
+            CommitSignatureView, CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView,
+            DiffLineView, DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView,
+            IssueCommentFormTemplate, IssueCommentRevisionView, IssueCommentView, IssueEntryView,
+            IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate, LanguageView,
+            LoginTemplate, MirrorView, OrganizationCardView, OrganizationMemberView,
+            OrganizationSettingsMemberView, OrganizationSettingsTemplate, OrganizationTemplate,
+            OrganizationsTemplate, RegisterTemplate, RenderOr500, RepoActionView, RepoEntry,
+            RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
+            format_time_label, format_updated_label,
         },
     },
 };
@@ -70,6 +77,7 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/register", get(register_form).post(register_submit))
         .route("/logout", post(logout))
         .route("/repos", post(create_repo))
+        .merge(organization_routes())
         .route("/settings", get(user_settings_page))
         .route("/settings/password", post(user_change_password))
         .merge(user_key_routes())
@@ -362,8 +370,8 @@ async fn register_submit(session: Session, Form(form): Form<RegisterForm>) -> Re
         return register_error("Пароль должен быть не короче 8 символов");
     }
 
-    match User::load(&crate::db::get(), &form.username).await {
-        Ok(Some(_)) => return register_error("Пользователь с таким логином уже существует"),
+    match find_owner_conflict(&crate::db::get(), &form.username).await {
+        Ok(Some(conflict)) => return register_error(conflict.message()),
         Ok(None) => {}
         Err(e) => {
             warn!("Failed to check user '{}': {e}", form.username);
@@ -423,6 +431,7 @@ async fn render_dashboard(
         None => false,
     };
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let organizations = load_all_organizations().await;
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -431,7 +440,7 @@ async fn render_dashboard(
     let mut repos = Vec::new();
     let mut languages = BTreeSet::new();
 
-    for info in all {
+    for info in &all {
         let metadata = match metadata_mgr.get_metadata(&info.owner, &info.repo).await {
             Ok(metadata) => metadata,
             Err(e) => {
@@ -442,51 +451,36 @@ async fn render_dashboard(
                 continue;
             }
         };
-
-        let access = match &username {
-            Some(user) if admin => {
-                let ssh_user = if metadata.visibility == Visibility::Private {
-                    user.as_str()
-                } else {
-                    "public"
-                };
-                Some((info.owner == *user, ssh_user))
-            }
-            Some(user) => {
-                if info.owner == *user {
-                    Some((true, user.as_str()))
-                } else if RepositoryMetadataManager::metadata_allows(
-                    &metadata,
-                    &info.owner,
-                    Some(user.as_str()),
-                ) {
-                    let ssh_user = if metadata.visibility == Visibility::Private {
-                        user.as_str()
-                    } else {
-                        "public"
-                    };
-                    Some((false, ssh_user))
-                } else {
-                    None
-                }
-            }
-            None => {
-                if metadata.visibility == Visibility::Public {
-                    Some((false, "public"))
-                } else {
-                    None
-                }
-            }
-        };
-
-        let Some((is_owner, ssh_user)) = access else {
+        if !metadata_mgr
+            .metadata_access_allowed(&metadata, &info.owner, username.as_deref())
+            .await
+        {
             continue;
+        }
+        let owner_org = organizations
+            .iter()
+            .find(|organization| organization.name == info.owner);
+        let role = match (&username, owner_org) {
+            (Some(user), Some(organization)) => organization.role_of(user),
+            _ => None,
         };
+        let ssh_user = if metadata.visibility == Visibility::Private {
+            username.as_deref().unwrap_or("public")
+        } else {
+            "public"
+        };
+        let access_label = dashboard_access_label(username.as_deref(), admin, &info.owner, role);
         for language in &info.languages {
             languages.insert(language.name.to_string());
         }
         repos.push(build_repo_entry(
-            &info, &metadata, is_owner, ssh_user, config, authority, now_ts,
+            info,
+            &metadata,
+            &access_label,
+            ssh_user,
+            config,
+            authority,
+            now_ts,
         ));
     }
 
@@ -496,6 +490,24 @@ async fn render_dashboard(
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    let my_organizations: Vec<&Organization> = username.as_ref().map_or_else(Vec::new, |user| {
+        organizations
+            .iter()
+            .filter(|organization| organization.is_member(user))
+            .collect()
+    });
+    let organization_cards = my_organizations
+        .iter()
+        .map(|organization| organization_card(organization, &all, username.as_deref()))
+        .collect();
+    let mut repo_owners = Vec::new();
+    if let Some(user) = &username {
+        repo_owners.push(user.clone());
+        for organization in &my_organizations {
+            repo_owners.push(organization.name.clone());
+        }
+    }
+
     Html(
         DashboardTemplate {
             user: username.clone(),
@@ -503,12 +515,60 @@ async fn render_dashboard(
             is_admin: admin,
             repos,
             languages: languages.into_iter().collect(),
+            organizations: organization_cards,
+            repo_owners,
             message,
             error,
         }
         .render_or_500(),
     )
     .into_response()
+}
+
+fn dashboard_access_label(
+    username: Option<&str>,
+    admin: bool,
+    owner: &str,
+    role: Option<OrgRole>,
+) -> String {
+    if username == Some(owner) {
+        "владелец".to_string()
+    } else if let Some(role) = role {
+        role.label().to_string()
+    } else if admin {
+        "администратор".to_string()
+    } else {
+        "только чтение".to_string()
+    }
+}
+
+fn org_initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map_or('?', |ch| ch.to_ascii_uppercase())
+        .to_string()
+}
+
+fn organization_card(
+    organization: &Organization,
+    repos: &[RepoInfo],
+    username: Option<&str>,
+) -> OrganizationCardView {
+    OrganizationCardView {
+        name: organization.name.clone(),
+        display_name: organization.display_name.clone(),
+        description: organization.description.clone(),
+        avatar_url: organization.avatar_url.clone(),
+        avatar_initial: org_initial(&organization.display_name),
+        member_count: organization.members.len(),
+        repo_count: repos
+            .iter()
+            .filter(|repo| repo.owner == organization.name)
+            .count(),
+        role_label: username
+            .and_then(|user| organization.role_of(user))
+            .map(|role| role.label().to_string()),
+    }
 }
 
 /// Проверяет, является ли пользователь администратором.
@@ -526,7 +586,7 @@ fn avatar_initial(username: Option<&str>) -> String {
 fn build_repo_entry(
     info: &RepoInfo,
     metadata: &RepositoryMetadata,
-    is_owner: bool,
+    access_label: &str,
     ssh_user: &str,
     config: &Config,
     authority: &str,
@@ -539,7 +599,7 @@ fn build_repo_entry(
         ssh_url,
         path,
         is_private: metadata.visibility == Visibility::Private,
-        is_owner,
+        access_label: access_label.to_string(),
         languages: info
             .languages
             .iter()
@@ -562,6 +622,8 @@ fn build_repo_entry(
 #[derive(Deserialize)]
 struct CreateRepoForm {
     name: String,
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 fn validate_repo_name(name: &str) -> Result<(), &'static str> {
@@ -591,21 +653,996 @@ async fn create_repo(
         )
         .await;
     }
-
-    let path = config.general.repos_base.join(&username).join(name);
-    if let Err(e) = create_bare_repo(&path) {
-        warn!("Failed to create repository {}/{}: {e}", username, name);
+    let owner = form
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+    let db = crate::db::get();
+    let owner_allowed = if owner == username {
+        true
+    } else {
+        match OrganizationManager::new(db).load(&owner).await {
+            Ok(Some(organization)) => {
+                organization.is_member(&username) || is_admin(&username).await
+            }
+            Ok(None) => false,
+            Err(e) => {
+                warn!("Failed to load repository owner '{owner}': {e}");
+                false
+            }
+        }
+    };
+    if !owner_allowed {
         return render_dashboard(
             &config,
             &authority,
             Some(username),
             None,
-            Some(format!("Не удалось создать репозиторий: {e}")),
+            Some(
+                "Можно создать репозиторий только от своего имени или от имени организации, где вы состоите"
+                    .to_string(),
+            ),
         )
         .await;
     }
 
+    if let Err(message) = create_repo_directory(&config, &owner, name) {
+        return render_dashboard(&config, &authority, Some(username), None, Some(message)).await;
+    }
+
     Redirect::to("/").into_response()
+}
+
+fn create_repo_directory(config: &Config, owner: &str, name: &str) -> Result<(), String> {
+    validate_repo_name(name).map_err(str::to_string)?;
+    let path = config.general.repos_base.join(owner).join(name);
+    if let Err(e) = create_bare_repo(&path) {
+        warn!("Failed to create repository {owner}/{name}: {e}");
+        return Err(format!("Не удалось создать репозиторий: {e}"));
+    }
+    Ok(())
+}
+
+// -------------------- Организации --------------------
+
+fn organization_routes() -> Router<Config> {
+    Router::new()
+        .route(
+            "/organizations",
+            get(organizations_page).post(organization_create_submit),
+        )
+        .route("/org/{name}", get(organization_page))
+        .route("/org/{name}/repos", post(org_create_repo))
+        .route("/org/{name}/settings", get(org_settings_page))
+        .route("/org/{name}/settings/profile", post(org_update_profile))
+        .route("/org/{name}/settings/members/add", post(org_add_member))
+        .route(
+            "/org/{name}/settings/members/role",
+            post(org_set_member_role),
+        )
+        .route(
+            "/org/{name}/settings/members/remove",
+            post(org_remove_member),
+        )
+        .route(
+            "/org/{name}/settings/transfer",
+            post(org_transfer_ownership),
+        )
+        .route("/org/{name}/settings/delete", post(org_delete))
+}
+
+async fn load_all_organizations() -> Vec<Organization> {
+    OrganizationManager::new(crate::db::get())
+        .list_all()
+        .await
+        .unwrap_or_else(|e| {
+            warn!("Failed to list organizations: {e}");
+            Vec::new()
+        })
+}
+
+#[derive(Deserialize, Default)]
+struct OrgQuery {
+    msg: Option<String>,
+    err: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OrgForm {
+    name: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    avatar_url: String,
+}
+
+#[derive(Deserialize)]
+struct OrgProfileForm {
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    avatar_url: String,
+}
+
+#[derive(Deserialize)]
+struct OrgMemberForm {
+    username: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct OrgRemoveMemberForm {
+    username: String,
+}
+
+#[derive(Deserialize)]
+struct OrgTransferForm {
+    new_owner: String,
+}
+
+#[derive(Deserialize)]
+struct OrgDeleteForm {
+    confirm: String,
+}
+
+#[derive(Deserialize)]
+struct OrgRepoForm {
+    name: String,
+}
+
+fn org_page_redirect(name: &str, msg: Option<&str>, err: Option<&str>) -> Response {
+    let mut url = format!("/org/{name}");
+    if let Some(msg) = msg {
+        url.push_str("?msg=");
+        url.push_str(&utf8_percent_encode(msg, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+fn org_settings_redirect(name: &str, msg: Option<&str>, err: Option<&str>) -> Response {
+    let mut url = format!("/org/{name}/settings");
+    if let Some(msg) = msg {
+        url.push_str("?msg=");
+        url.push_str(&utf8_percent_encode(msg, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+fn organizations_redirect(msg: Option<&str>, err: Option<&str>) -> Response {
+    let mut url = String::from("/organizations");
+    if let Some(msg) = msg {
+        url.push_str("?msg=");
+        url.push_str(&utf8_percent_encode(msg, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+async fn render_organizations_page(
+    config: &Config,
+    username: Option<&str>,
+    message: Option<String>,
+    error: Option<String>,
+    status: StatusCode,
+) -> Response {
+    let db = crate::db::get();
+    let all = scan_repos(&config.general.repos_base);
+    let organizations = match OrganizationManager::new(db).list_all().await {
+        Ok(organizations) => organizations,
+        Err(e) => {
+            warn!("Failed to list organizations: {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организации",
+            );
+        }
+    };
+    let cards = organizations
+        .iter()
+        .map(|organization| organization_card(organization, &all, username))
+        .collect();
+    let admin = match username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
+    (
+        status,
+        Html(
+            OrganizationsTemplate {
+                user: username.map(ToOwned::to_owned),
+                avatar_initial: avatar_initial(username),
+                is_admin: admin,
+                organizations: cards,
+                message,
+                error,
+            }
+            .render_or_500(),
+        ),
+    )
+        .into_response()
+}
+
+async fn organizations_page(
+    user: Option<AuthUser>,
+    State(config): State<Config>,
+    Query(query): Query<OrgQuery>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    render_organizations_page(
+        &config,
+        username.as_deref(),
+        query.msg.filter(|message| !message.is_empty()),
+        query.err.filter(|error| !error.is_empty()),
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn organization_create_submit(
+    AuthUser(username): AuthUser,
+    State(config): State<Config>,
+    Form(form): Form<OrgForm>,
+) -> Response {
+    let name = match validate_organization_name(&form.name) {
+        Ok(name) => name,
+        Err(message) => {
+            return render_organizations_page(
+                &config,
+                Some(&username),
+                None,
+                Some(message.to_string()),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+    let display_name = match validate_display_name(&form.display_name, &name) {
+        Ok(display_name) => display_name,
+        Err(message) => {
+            return render_organizations_page(
+                &config,
+                Some(&username),
+                None,
+                Some(message.to_string()),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+    let description = match validate_description(&form.description) {
+        Ok(description) => description,
+        Err(message) => {
+            return render_organizations_page(
+                &config,
+                Some(&username),
+                None,
+                Some(message.to_string()),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+    let avatar_url = match validate_avatar_url(&form.avatar_url) {
+        Ok(avatar_url) => avatar_url,
+        Err(message) => {
+            return render_organizations_page(
+                &config,
+                Some(&username),
+                None,
+                Some(message),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+    };
+
+    let manager = OrganizationManager::new(crate::db::get());
+    match manager
+        .create(
+            &name,
+            &display_name,
+            &description,
+            avatar_url.as_deref(),
+            &username,
+            now_unix(),
+        )
+        .await
+    {
+        Ok(_) => org_page_redirect(&name, Some("Организация создана"), None),
+        Err(e) => {
+            warn!("Failed to create organization '{name}': {e}");
+            render_organizations_page(
+                &config,
+                Some(&username),
+                None,
+                Some(e.to_string()),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+    }
+}
+
+async fn render_organization_page(
+    config: &Config,
+    authority: &str,
+    organization: &Organization,
+    username: Option<&str>,
+    message: Option<String>,
+    error: Option<String>,
+) -> Response {
+    let db = crate::db::get();
+    let admin = match username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
+    let role = username.and_then(|user| organization.role_of(user));
+    let can_manage = username.is_some_and(|user| organization.can_manage(user, admin));
+    let can_create_repo = admin || username.is_some_and(|user| organization.is_member(user));
+    let now_ts = now_unix();
+    let metadata_mgr = RepositoryMetadataManager::new(db);
+    let all = scan_repos(&config.general.repos_base);
+    let mut repos = Vec::new();
+    for info in all.iter().filter(|info| info.owner == organization.name) {
+        let metadata = match metadata_mgr.get_metadata(&info.owner, &info.repo).await {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                warn!(
+                    "Failed to load metadata for {}/{}: {e}",
+                    info.owner, info.repo
+                );
+                continue;
+            }
+        };
+        if !metadata_mgr
+            .metadata_access_allowed(&metadata, &info.owner, username)
+            .await
+        {
+            continue;
+        }
+        let ssh_user = if metadata.visibility == Visibility::Private {
+            username.unwrap_or("public")
+        } else {
+            "public"
+        };
+        let access_label = dashboard_access_label(username, admin, &info.owner, role);
+        repos.push(build_repo_entry(
+            info,
+            &metadata,
+            &access_label,
+            ssh_user,
+            config,
+            authority,
+            now_ts,
+        ));
+    }
+    repos.sort_by(|a, b| {
+        b.updated_ts
+            .cmp(&a.updated_ts)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let members = organization
+        .members
+        .iter()
+        .map(|member| OrganizationMemberView {
+            username: member.username.clone(),
+            role: member.role.as_str().to_string(),
+            role_label: member.role.label().to_string(),
+        })
+        .collect();
+    Html(
+        OrganizationTemplate {
+            user: username.map(ToOwned::to_owned),
+            avatar_initial: avatar_initial(username),
+            is_admin: admin,
+            name: organization.name.clone(),
+            display_name: organization.display_name.clone(),
+            description: organization.description.clone(),
+            avatar_url: organization.avatar_url.clone(),
+            org_initial: org_initial(&organization.display_name),
+            role_label: role.map(|role| role.label().to_string()),
+            can_manage,
+            can_create_repo,
+            repos,
+            members,
+            settings_url: format!("/org/{}/settings", organization.name),
+            message,
+            error,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+async fn organization_page(
+    user: Option<AuthUser>,
+    AxumPath(name): AxumPath<String>,
+    State(config): State<Config>,
+    headers: HeaderMap,
+    Query(query): Query<OrgQuery>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let key = name.trim().to_ascii_lowercase();
+    let manager = OrganizationManager::new(crate::db::get());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let authority = request_authority(&headers, &config);
+    render_organization_page(
+        &config,
+        &authority,
+        &organization,
+        username.as_deref(),
+        query.msg.filter(|message| !message.is_empty()),
+        query.err.filter(|error| !error.is_empty()),
+    )
+    .await
+}
+
+async fn org_create_repo(
+    AuthUser(username): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    State(config): State<Config>,
+    Form(form): Form<OrgRepoForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let manager = OrganizationManager::new(crate::db::get());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&username).await;
+    if !organization.is_member(&username) && !admin {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You are not a member of this organization",
+        );
+    }
+    let repo = form.name.trim();
+    if let Err(message) = validate_repo_name(repo) {
+        return org_page_redirect(&organization.name, None, Some(message));
+    }
+    if let Err(message) = create_repo_directory(&config, &organization.name, repo) {
+        return org_page_redirect(&organization.name, None, Some(&message));
+    }
+    Redirect::to(&format!("/repo/{}/{repo}", organization.name)).into_response()
+}
+
+async fn org_settings_page(
+    AuthUser(username): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    State(config): State<Config>,
+    Query(query): Query<OrgQuery>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let db = crate::db::get();
+    let manager = OrganizationManager::new(db.clone());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&username).await;
+    if !organization.can_manage(&username, admin) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You cannot manage this organization",
+        );
+    }
+    let users = User::list_all(&db).await.unwrap_or_else(|e| {
+        warn!("Failed to list users: {e}");
+        Vec::new()
+    });
+    let members: Vec<OrganizationSettingsMemberView> = organization
+        .members
+        .iter()
+        .map(|member| OrganizationSettingsMemberView {
+            username: member.username.clone(),
+            role: member.role.as_str().to_string(),
+            role_label: member.role.label().to_string(),
+            is_self: member.username == username,
+        })
+        .collect();
+    let available_users: Vec<String> = users
+        .iter()
+        .map(|user| user.username.clone())
+        .filter(|user| user != "public" && organization.role_of(user).is_none())
+        .collect();
+    let transfer_users: Vec<String> = users
+        .iter()
+        .map(|user| user.username.clone())
+        .filter(|user| user != "public" && user != &organization.owner)
+        .collect();
+    let repo_count = scan_repos(&config.general.repos_base)
+        .iter()
+        .filter(|repo| repo.owner == organization.name)
+        .count();
+    Html(
+        OrganizationSettingsTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(Some(&username)),
+            is_admin: admin,
+            name: organization.name.clone(),
+            display_name: organization.display_name.clone(),
+            description: organization.description.clone(),
+            avatar_url: organization.avatar_url.clone(),
+            org_initial: org_initial(&organization.display_name),
+            members,
+            available_users,
+            transfer_users,
+            can_delete: organization.can_delete(&username, admin),
+            can_transfer: organization.can_delete(&username, admin),
+            repo_count,
+            message: query.msg.filter(|message| !message.is_empty()),
+            error: query.err.filter(|error| !error.is_empty()),
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+async fn org_update_profile(
+    AuthUser(username): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    Form(form): Form<OrgProfileForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let db = crate::db::get();
+    let manager = OrganizationManager::new(db.clone());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&username).await;
+    if !organization.can_manage(&username, admin) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You cannot manage this organization",
+        );
+    }
+    let display_name = match validate_display_name(&form.display_name, &organization.name) {
+        Ok(display_name) => display_name,
+        Err(message) => {
+            return org_settings_redirect(&organization.name, None, Some(message));
+        }
+    };
+    let description = match validate_description(&form.description) {
+        Ok(description) => description,
+        Err(message) => {
+            return org_settings_redirect(&organization.name, None, Some(message));
+        }
+    };
+    let avatar_url = match validate_avatar_url(&form.avatar_url) {
+        Ok(avatar_url) => avatar_url,
+        Err(message) => {
+            return org_settings_redirect(&organization.name, None, Some(&message));
+        }
+    };
+    match manager
+        .update_profile(
+            &organization.name,
+            &display_name,
+            &description,
+            avatar_url.as_deref(),
+            now_unix(),
+        )
+        .await
+    {
+        Ok(()) => org_settings_redirect(&organization.name, Some("Профиль обновлён"), None),
+        Err(e) => {
+            warn!("Failed to update organization '{}': {e}", organization.name);
+            org_settings_redirect(
+                &organization.name,
+                None,
+                Some("Не удалось обновить профиль организации"),
+            )
+        }
+    }
+}
+
+async fn org_add_member(
+    AuthUser(actor): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    Form(form): Form<OrgMemberForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let db = crate::db::get();
+    let manager = OrganizationManager::new(db.clone());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&actor).await;
+    let Some(role) = OrgRole::parse(&form.role) else {
+        return org_settings_redirect(&organization.name, None, Some("Неизвестная роль"));
+    };
+    let target = form.username.trim();
+    if let Err(message) = validate_username(target) {
+        return org_settings_redirect(&organization.name, None, Some(message));
+    }
+    if !organization.can_add_member(&actor, admin, role) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You cannot add members with this role",
+        );
+    }
+    match User::load(&db, target).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return org_settings_redirect(&organization.name, None, Some("Пользователь не найден"));
+        }
+        Err(e) => {
+            warn!("Failed to load user '{target}': {e}");
+            return org_settings_redirect(
+                &organization.name,
+                None,
+                Some("Не удалось проверить пользователя"),
+            );
+        }
+    }
+    match manager
+        .add_member(&organization.name, target, role, now_unix())
+        .await
+    {
+        Ok(()) => org_settings_redirect(&organization.name, Some("Участник добавлен"), None),
+        Err(e) => {
+            warn!(
+                "Failed to add member '{target}' to '{}': {e}",
+                organization.name
+            );
+            org_settings_redirect(&organization.name, None, Some(&e.to_string()))
+        }
+    }
+}
+
+async fn org_set_member_role(
+    AuthUser(actor): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    Form(form): Form<OrgMemberForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let manager = OrganizationManager::new(crate::db::get());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&actor).await;
+    let Some(new_role) = OrgRole::parse(&form.role) else {
+        return org_settings_redirect(&organization.name, None, Some("Неизвестная роль"));
+    };
+    let target = form.username.trim();
+    let Some(target_role) = organization.role_of(target) else {
+        return org_settings_redirect(&organization.name, None, Some("Участник не найден"));
+    };
+    if !organization.can_change_member_role(&actor, admin, target_role, new_role) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You cannot change this member's role",
+        );
+    }
+    match manager
+        .set_member_role(&organization.name, target, new_role, now_unix())
+        .await
+    {
+        Ok(()) => org_settings_redirect(&organization.name, Some("Роль обновлена"), None),
+        Err(e) => {
+            warn!(
+                "Failed to change role of '{target}' in '{}': {e}",
+                organization.name
+            );
+            org_settings_redirect(&organization.name, None, Some(&e.to_string()))
+        }
+    }
+}
+
+async fn org_remove_member(
+    AuthUser(actor): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    Form(form): Form<OrgRemoveMemberForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let manager = OrganizationManager::new(crate::db::get());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&actor).await;
+    let target = form.username.trim();
+    let Some(target_role) = organization.role_of(target) else {
+        return org_settings_redirect(&organization.name, None, Some("Участник не найден"));
+    };
+    if !organization.can_remove_member(&actor, admin, target_role) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You cannot remove this member",
+        );
+    }
+    match manager
+        .remove_member(&organization.name, target, now_unix())
+        .await
+    {
+        Ok(()) => org_settings_redirect(&organization.name, Some("Участник удалён"), None),
+        Err(e) => {
+            warn!(
+                "Failed to remove member '{target}' from '{}': {e}",
+                organization.name
+            );
+            org_settings_redirect(&organization.name, None, Some(&e.to_string()))
+        }
+    }
+}
+
+async fn org_transfer_ownership(
+    AuthUser(actor): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    Form(form): Form<OrgTransferForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let db = crate::db::get();
+    let manager = OrganizationManager::new(db.clone());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&actor).await;
+    if !organization.can_delete(&actor, admin) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "Only the organization owner can transfer it",
+        );
+    }
+    let new_owner = form.new_owner.trim();
+    if let Err(message) = validate_username(new_owner) {
+        return org_settings_redirect(&organization.name, None, Some(message));
+    }
+    if new_owner == organization.owner {
+        return org_settings_redirect(
+            &organization.name,
+            None,
+            Some("Пользователь уже является владельцем организации"),
+        );
+    }
+    match User::load(&db, new_owner).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return org_settings_redirect(&organization.name, None, Some("Пользователь не найден"));
+        }
+        Err(e) => {
+            warn!("Failed to load transfer target user '{new_owner}': {e}");
+            return org_settings_redirect(
+                &organization.name,
+                None,
+                Some("Не удалось проверить пользователя"),
+            );
+        }
+    }
+    match manager
+        .transfer_ownership(&organization.name, new_owner, now_unix())
+        .await
+    {
+        Ok(()) => org_settings_redirect(
+            &organization.name,
+            Some("Организация передана новому владельцу"),
+            None,
+        ),
+        Err(e) => {
+            warn!(
+                "Failed to transfer organization '{}' to '{new_owner}': {e}",
+                organization.name
+            );
+            org_settings_redirect(
+                &organization.name,
+                None,
+                Some("Не удалось передать организацию"),
+            )
+        }
+    }
+}
+
+async fn org_delete(
+    AuthUser(actor): AuthUser,
+    AxumPath(name): AxumPath<String>,
+    State(config): State<Config>,
+    Form(form): Form<OrgDeleteForm>,
+) -> Response {
+    let key = name.trim().to_ascii_lowercase();
+    let manager = OrganizationManager::new(crate::db::get());
+    let organization = match manager.load(&key).await {
+        Ok(Some(organization)) => organization,
+        Ok(None) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Организация не найдена",
+                "Organization not found",
+            );
+        }
+        Err(e) => {
+            warn!("Failed to load organization '{key}': {e}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить организацию",
+            );
+        }
+    };
+    let admin = is_admin(&actor).await;
+    if !organization.can_delete(&actor, admin) {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "Only the organization owner can delete it",
+        );
+    }
+    if form.confirm.trim() != organization.name {
+        return org_settings_redirect(
+            &organization.name,
+            None,
+            Some("Для удаления введите имя организации"),
+        );
+    }
+    let repo_count = scan_repos(&config.general.repos_base)
+        .iter()
+        .filter(|repo| repo.owner == organization.name)
+        .count();
+    if repo_count > 0 {
+        return org_settings_redirect(
+            &organization.name,
+            None,
+            Some("Нельзя удалить организацию, пока в ней есть репозитории"),
+        );
+    }
+    match manager.delete(&organization.name).await {
+        Ok(()) => organizations_redirect(
+            Some(&format!("Организация {} удалена", organization.name)),
+            None,
+        ),
+        Err(e) => {
+            warn!("Failed to delete organization '{}': {e}", organization.name);
+            org_settings_redirect(
+                &organization.name,
+                None,
+                Some("Не удалось удалить организацию"),
+            )
+        }
+    }
 }
 
 // -------------------- Просмотр репозитория --------------------
@@ -986,7 +2023,11 @@ async fn load_page_chrome(
     username: Option<&str>,
     metadata: &RepositoryMetadata,
 ) -> RepoPageChrome {
-    let is_owner = username.is_some_and(|user| user == owner);
+    let db = crate::db::get();
+    let is_owner = match username {
+        Some(user) => is_owner_manager(&db, owner, user).await,
+        None => false,
+    };
     let admin = match username {
         Some(user) => is_admin(user).await,
         None => false,
@@ -1967,12 +3008,9 @@ async fn ensure_read_access(
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
     match metadata_mgr.get_metadata(owner, repo).await {
         Ok(metadata) => {
-            if RepositoryMetadataManager::metadata_allows(&metadata, owner, username) {
-                return Ok(metadata);
-            }
-            // Администратор видит все репозитории.
-            if let Some(user) = username
-                && is_admin(user).await
+            if metadata_mgr
+                .metadata_access_allowed(&metadata, owner, username)
+                .await
             {
                 return Ok(metadata);
             }
@@ -2233,6 +3271,44 @@ fn build_issue_tabs(
             active: active == IssueFilter::All,
         },
     ]
+}
+
+async fn can_modify_issue_for(
+    owner: &str,
+    username: &str,
+    collaborators: &[String],
+    issue_author: &str,
+) -> bool {
+    let db = crate::db::get();
+    let admin = is_admin(username).await;
+    let org_staff = is_organization_member(&db, owner, username).await;
+    can_modify_issue_as(
+        Some(username),
+        owner,
+        collaborators,
+        issue_author,
+        admin,
+        org_staff,
+    )
+}
+
+async fn can_edit_comment_for(
+    owner: &str,
+    username: &str,
+    collaborators: &[String],
+    comment_author: &str,
+) -> bool {
+    let db = crate::db::get();
+    let admin = is_admin(username).await;
+    let org_staff = is_organization_member(&db, owner, username).await;
+    can_edit_comment_as(
+        Some(username),
+        owner,
+        collaborators,
+        comment_author,
+        admin,
+        org_staff,
+    )
 }
 
 async fn load_issue_for_read(
@@ -2524,12 +3600,17 @@ async fn issue_view(
         };
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
     let chrome = load_page_chrome(&owner, &repo_path, username.as_deref(), &metadata).await;
-    let can_modify = can_modify_issue(
+    let org_staff = match username.as_deref() {
+        Some(user) => is_organization_member(&crate::db::get(), &owner, user).await,
+        None => false,
+    };
+    let can_modify = can_modify_issue_as(
         username.as_deref(),
         &owner,
         &metadata.collaborators,
         &issue.author,
         chrome.admin,
+        org_staff,
     );
     let now_ts = now_unix();
     let base_url = format!("/repo/{owner}/{repo}/issues/{}", issue.number);
@@ -2543,12 +3624,13 @@ async fn issue_view(
             body: comment.body.clone(),
             created_label: format_time_label(comment.created_at, now_ts),
             edited_label: comment_edited_label(comment, now_ts),
-            can_edit: can_edit_comment(
+            can_edit: can_edit_comment_as(
                 username.as_deref(),
                 &owner,
                 &metadata.collaborators,
                 &comment.author,
                 chrome.admin,
+                org_staff,
             ),
             edit_url: format!("{base_url}/comments/{}/edit", comment.id),
             delete_url: format!("{base_url}/comments/{}/delete", comment.id),
@@ -2705,14 +3787,7 @@ async fn issue_comment_edit_form(
     let Some((_, comment)) = find_issue_comment(&issue, &comment_id) else {
         return render_comment_not_found();
     };
-    let admin = is_admin(&username).await;
-    if !can_edit_comment(
-        Some(&username),
-        &owner,
-        &metadata.collaborators,
-        &comment.author,
-        admin,
-    ) {
+    if !can_edit_comment_for(&owner, &username, &metadata.collaborators, &comment.author).await {
         return render_forbidden_comment_action();
     }
     let comment_id = comment.id.clone();
@@ -2748,14 +3823,7 @@ async fn issue_comment_edit_submit(
     let Some((parsed_id, comment)) = find_issue_comment(&issue, &comment_id) else {
         return render_comment_not_found();
     };
-    let admin = is_admin(&username).await;
-    if !can_edit_comment(
-        Some(&username),
-        &owner,
-        &metadata.collaborators,
-        &comment.author,
-        admin,
-    ) {
+    if !can_edit_comment_for(&owner, &username, &metadata.collaborators, &comment.author).await {
         return render_forbidden_comment_action();
     }
     let issue_number = issue.number;
@@ -2840,14 +3908,7 @@ async fn issue_comment_delete_submit(
     let Some((parsed_id, comment)) = find_issue_comment(&issue, &comment_id) else {
         return render_comment_not_found();
     };
-    let admin = is_admin(&username).await;
-    if !can_edit_comment(
-        Some(&username),
-        &owner,
-        &metadata.collaborators,
-        &comment.author,
-        admin,
-    ) {
+    if !can_edit_comment_for(&owner, &username, &metadata.collaborators, &comment.author).await {
         return render_forbidden_comment_delete();
     }
     let issue_number = issue.number;
@@ -2883,14 +3944,7 @@ async fn issue_state_submit(
             Ok(value) => value,
             Err(response) => return response,
         };
-    let admin = is_admin(&username).await;
-    if !can_modify_issue(
-        Some(&username),
-        &owner,
-        &metadata.collaborators,
-        &issue.author,
-        admin,
-    ) {
+    if !can_modify_issue_for(&owner, &username, &metadata.collaborators, &issue.author).await {
         return render_forbidden_issue_action();
     }
     let Some(state) = IssueState::parse(form.state.trim()) else {
@@ -2931,14 +3985,7 @@ async fn issue_edit_form(
             Ok(value) => value,
             Err(response) => return response,
         };
-    let admin = is_admin(&username).await;
-    if !can_modify_issue(
-        Some(&username),
-        &owner,
-        &metadata.collaborators,
-        &issue.author,
-        admin,
-    ) {
+    if !can_modify_issue_for(&owner, &username, &metadata.collaborators, &issue.author).await {
         return render_forbidden_issue_action();
     }
     render_issue_form_page(IssueFormPage {
@@ -2967,14 +4014,7 @@ async fn issue_edit_submit(
             Ok(value) => value,
             Err(response) => return response,
         };
-    let admin = is_admin(&username).await;
-    if !can_modify_issue(
-        Some(&username),
-        &owner,
-        &metadata.collaborators,
-        &issue.author,
-        admin,
-    ) {
+    if !can_modify_issue_for(&owner, &username, &metadata.collaborators, &issue.author).await {
         return render_forbidden_issue_action();
     }
     match validate_issue_fields(&form.title, &form.body) {
@@ -3125,6 +4165,34 @@ async fn load_upstream_branches(
     state
 }
 
+async fn repository_transfer_targets(owner: &str) -> Vec<String> {
+    let db = crate::db::get();
+    let mut targets: Vec<String> = match User::list_all(&db).await {
+        Ok(users) => users
+            .into_iter()
+            .map(|user| user.username)
+            .filter(|name| name != owner && is_valid_username(name) && name != "public")
+            .collect(),
+        Err(e) => {
+            warn!("Failed to list users for repository transfer: {e}");
+            Vec::new()
+        }
+    };
+    match OrganizationManager::new(db).list_all().await {
+        Ok(organizations) => {
+            targets.extend(
+                organizations
+                    .into_iter()
+                    .map(|organization| organization.name)
+                    .filter(|name| name != owner),
+            );
+        }
+        Err(e) => warn!("Failed to list organizations for repository transfer: {e}"),
+    }
+    targets.sort();
+    targets
+}
+
 async fn repo_settings(
     AuthUser(username): AuthUser,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
@@ -3182,17 +4250,7 @@ async fn repo_settings(
     let message = settings_message(query.saved.as_deref());
     let error = query.err.filter(|message| !message.is_empty());
     let (http_url, ssh_url) = clone_urls(&config, &authority, &owner, &repo, ssh_user);
-    let transfer_users: Vec<String> = match User::list_all(&crate::db::get()).await {
-        Ok(users) => users
-            .into_iter()
-            .map(|user| user.username)
-            .filter(|name| name != &owner && is_valid_username(name) && name != "public")
-            .collect(),
-        Err(e) => {
-            warn!("Failed to list users for repository transfer: {e}");
-            Vec::new()
-        }
-    };
+    let transfer_users = repository_transfer_targets(&owner).await;
 
     let actions_url = format!("/repo/{owner}/{repo}/settings/actions");
     Html(
@@ -3596,38 +4654,45 @@ fn dashboard_redirect_with_message(message: &str) -> Response {
     Redirect::to(&url).into_response()
 }
 
-async fn validate_transfer_target(owner: &str, repo: &str, new_owner: &str) -> Option<Response> {
+async fn validate_transfer_target(
+    owner: &str,
+    repo: &str,
+    new_owner: &str,
+) -> Result<String, Response> {
     if !is_valid_username(new_owner) || new_owner == "public" {
-        return Some(settings_redirect(
+        return Err(settings_redirect(
             owner,
             repo,
             None,
             Some("Недопустимое имя нового владельца"),
         ));
     }
-    if new_owner == owner {
-        return Some(settings_redirect(
+    match resolve_owner_name(&crate::db::get(), new_owner).await {
+        Ok(Some((resolved, _))) => {
+            if resolved == owner {
+                Err(settings_redirect(
+                    owner,
+                    repo,
+                    None,
+                    Some("Репозиторий уже принадлежит этому владельцу"),
+                ))
+            } else {
+                Ok(resolved)
+            }
+        }
+        Ok(None) => Err(settings_redirect(
             owner,
             repo,
             None,
-            Some("Репозиторий уже принадлежит этому пользователю"),
-        ));
-    }
-    match User::load(&crate::db::get(), new_owner).await {
-        Ok(Some(_)) => None,
-        Ok(None) => Some(settings_redirect(
-            owner,
-            repo,
-            None,
-            Some("Пользователь не найден"),
+            Some("Владелец не найден"),
         )),
         Err(e) => {
-            warn!("Failed to load transfer target user '{new_owner}': {e}");
-            Some(settings_redirect(
+            warn!("Failed to load transfer target owner '{new_owner}': {e}");
+            Err(settings_redirect(
                 owner,
                 repo,
                 None,
-                Some("Не удалось проверить пользователя"),
+                Some("Не удалось проверить владельца"),
             ))
         }
     }
@@ -3702,15 +4767,16 @@ async fn transfer_repo_form(
         return render_access_error(error);
     }
     let new_owner = form.new_owner.trim();
-    if let Some(response) = validate_transfer_target(&owner, &repo, new_owner).await {
-        return response;
-    }
+    let new_owner = match validate_transfer_target(&owner, &repo, new_owner).await {
+        Ok(new_owner) => new_owner,
+        Err(response) => return response,
+    };
 
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
     // Зеркало могло бы синхронизироваться по старому пути прямо во время переноса.
     let _guard = mirror::MIRROR_LOCK.lock().await;
     if let Some(response) =
-        ensure_transfer_destination_free(&config, &metadata_mgr, &owner, &repo, new_owner).await
+        ensure_transfer_destination_free(&config, &metadata_mgr, &owner, &repo, &new_owner).await
     {
         return response;
     }
@@ -3719,7 +4785,7 @@ async fn transfer_repo_form(
         &config.general.repos_base,
         &owner,
         &repo,
-        new_owner,
+        &new_owner,
     ) {
         Ok(path) => path,
         Err(e) => {
@@ -3734,7 +4800,7 @@ async fn transfer_repo_form(
     };
 
     if let Err(e) = metadata_mgr
-        .transfer_repository(&owner, &repo, new_owner)
+        .transfer_repository(&owner, &repo, &new_owner)
         .await
     {
         warn!(
@@ -3752,20 +4818,20 @@ async fn transfer_repo_form(
 
     let issues_mgr = IssueManager::new(crate::db::get());
     if let Err(e) = issues_mgr
-        .transfer_repository(&owner, &repo, new_owner)
+        .transfer_repository(&owner, &repo, &new_owner)
         .await
     {
         warn!(
             "Failed to transfer issues for {owner}/{repo} to {new_owner}: {e}; rolling back metadata and directory move"
         );
         if let Err(rollback_error) = issues_mgr
-            .transfer_repository(new_owner, &repo, &owner)
+            .transfer_repository(&new_owner, &repo, &owner)
             .await
         {
             warn!("Failed to roll back issues transfer for {owner}/{repo}: {rollback_error}");
         }
         if let Err(rollback_error) = metadata_mgr
-            .transfer_repository(new_owner, &repo, &owner)
+            .transfer_repository(&new_owner, &repo, &owner)
             .await
         {
             warn!("Failed to roll back metadata transfer for {owner}/{repo}: {rollback_error}");
@@ -3923,7 +4989,8 @@ async fn check_repo_manage_access(
     if !repo_exists(config, owner, repo) {
         return Err(ManageAccessError::NotFound);
     }
-    if username == owner {
+    let db = crate::db::get();
+    if is_owner_manager(&db, owner, username).await {
         return Ok(());
     }
     // Администратор управляет любым репозиторием.
@@ -3931,11 +4998,13 @@ async fn check_repo_manage_access(
         return Ok(());
     }
 
-    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let metadata_mgr = RepositoryMetadataManager::new(db);
     match metadata_mgr.get_metadata(owner, repo).await {
         Ok(metadata) => {
             let is_hidden_private = metadata.visibility == Visibility::Private
-                && !RepositoryMetadataManager::metadata_allows(&metadata, owner, Some(username));
+                && !metadata_mgr
+                    .metadata_access_allowed(&metadata, owner, Some(username))
+                    .await;
             if is_hidden_private {
                 Err(ManageAccessError::NotFound)
             } else {
@@ -4324,10 +5393,18 @@ async fn admin_page(
         }
     };
 
+    let organizations_raw = match OrganizationManager::new(db.clone()).list_all().await {
+        Ok(organizations) => organizations,
+        Err(e) => {
+            warn!("Failed to list organizations: {e}");
+            Vec::new()
+        }
+    };
+    let all_repos = scan_repos(&config.general.repos_base);
     let metadata_mgr = RepositoryMetadataManager::new(db.clone());
     let now_ts = now_unix();
     let mut repos = Vec::new();
-    for info in scan_repos(&config.general.repos_base) {
+    for info in &all_repos {
         let metadata = match metadata_mgr.get_metadata(&info.owner, &info.repo).await {
             Ok(metadata) => metadata,
             Err(e) => {
@@ -4357,6 +5434,24 @@ async fn admin_page(
     }
     repos.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let mut owners: Vec<String> = users.iter().map(|user| user.username.clone()).collect();
+    let mut organizations = Vec::new();
+    for organization in organizations_raw {
+        let repo_count = all_repos
+            .iter()
+            .filter(|repo| repo.owner == organization.name)
+            .count();
+        owners.push(organization.name.clone());
+        organizations.push(AdminOrgView {
+            name: organization.name,
+            display_name: organization.display_name,
+            description: organization.description,
+            member_count: organization.members.len(),
+            repo_count,
+        });
+    }
+    owners.sort();
+
     let users = users
         .into_iter()
         .map(|user| AdminUserView {
@@ -4374,6 +5469,8 @@ async fn admin_page(
             avatar_initial: avatar_initial(Some(&username)),
             users,
             repos,
+            organizations,
+            owners,
             mirror_interval: config.mirror.interval_minutes,
             message: query.msg.filter(|message| !message.is_empty()),
             error: query.err.filter(|error| !error.is_empty()),
@@ -4407,10 +5504,8 @@ async fn admin_create_user(
     }
 
     let db = crate::db::get();
-    match User::load(&db, username).await {
-        Ok(Some(_)) => {
-            return admin_redirect(None, Some("Пользователь с таким логином уже существует"));
-        }
+    match find_owner_conflict(&db, username).await {
+        Ok(Some(conflict)) => return admin_redirect(None, Some(conflict.message())),
         Ok(None) => {}
         Err(e) => {
             warn!("Failed to check user '{username}': {e}");
@@ -4637,9 +5732,9 @@ async fn validate_new_mirror_target(owner: &str, repo: &str) -> Result<(String, 
                 .to_string(),
         );
     }
-    match User::load(&crate::db::get(), owner).await {
-        Ok(Some(_)) => Ok((owner.to_string(), repo.to_string())),
-        Ok(None) => Err("Пользователь-владелец не найден".to_string()),
+    match resolve_owner_name(&crate::db::get(), owner).await {
+        Ok(Some((resolved, _))) => Ok((resolved, repo.to_string())),
+        Ok(None) => Err("Владелец не найден".to_string()),
         Err(e) => {
             warn!("Failed to check mirror owner '{owner}': {e}");
             Err("Не удалось проверить владельца".to_string())
@@ -4815,9 +5910,17 @@ fn generate_auto_user_password() -> Result<String, String> {
 
 async fn ensure_auto_mirror_owner(owner: &str) -> Result<Option<String>, String> {
     let db = crate::db::get();
-    match User::load(&db, owner).await {
+    match resolve_owner_name(&db, owner).await {
         Ok(Some(_)) => Ok(None),
         Ok(None) => {
+            match find_owner_conflict(&db, owner).await {
+                Ok(Some(conflict)) => return Err(conflict.message().to_string()),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("Failed to check mirror owner '{owner}': {e}");
+                    return Err("Не удалось проверить владельца".to_string());
+                }
+            }
             let password = generate_auto_user_password()?;
             match User::create_with_role(&db, owner, &password, false).await {
                 Ok(_) => {
@@ -4848,6 +5951,14 @@ async fn admin_create_auto_mirror_repo(
     let (owner, repo) = match parse_auto_mirror_target(&form.url) {
         Ok(target) => target,
         Err(message) => return admin_redirect(None, Some(&message)),
+    };
+    let owner = match resolve_owner_name(&crate::db::get(), &owner).await {
+        Ok(Some((resolved, _))) => resolved,
+        Ok(None) => owner,
+        Err(e) => {
+            warn!("Failed to check mirror owner '{owner}': {e}");
+            return admin_redirect(None, Some("Не удалось проверить владельца"));
+        }
     };
     let mirror = match build_mirror_config(
         &form.url,

@@ -4,14 +4,15 @@ use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
 use uu_git_server::gpg::GpgKeyInfo;
 use uu_git_server::web::gui::templates::{
-    AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView, Breadcrumb,
-    CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView, CommitsTemplate,
-    CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView, DiffSummaryView,
-    ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
+    AdminOrgView, AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
+    Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView,
+    CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView,
+    DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
     IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate, IssueTabView,
-    IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate,
-    MirrorView, RegisterTemplate, RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate,
-    SettingsTemplate,
+    IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate, MirrorView,
+    OrganizationCardView, OrganizationMemberView, OrganizationSettingsMemberView,
+    OrganizationSettingsTemplate, OrganizationTemplate, OrganizationsTemplate, RegisterTemplate,
+    RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate, SettingsTemplate,
     UpstreamBranchView, UserSettingsTemplate,
 };
 
@@ -92,6 +93,8 @@ fuzz_target!(|data: &[u8]| {
         is_admin: false,
         repos: Vec::new(),
         languages: Vec::new(),
+        organizations: Vec::new(),
+        repo_owners: Vec::new(),
         message: None,
         error: Some(raw.clone()),
     }
@@ -109,7 +112,7 @@ fuzz_target!(|data: &[u8]| {
         http_url: raw.clone(),
         ssh_url: raw.clone(),
         is_private: false,
-        is_owner: true,
+        access_label: raw.clone(),
         languages: vec![LanguageView {
             name: raw.clone(),
             percent: 100,
@@ -122,8 +125,19 @@ fuzz_target!(|data: &[u8]| {
         user: Some(raw.clone()),
         avatar_initial: raw.clone(),
         is_admin: false,
-        repos: vec![entry.clone(), entry],
+        repos: vec![entry.clone(), entry.clone()],
         languages: vec![raw.clone()],
+        organizations: vec![OrganizationCardView {
+            name: raw.clone(),
+            display_name: raw.clone(),
+            description: raw.clone(),
+            avatar_url: Some(raw.clone()),
+            avatar_initial: raw.clone(),
+            member_count: 1,
+            repo_count: 1,
+            role_label: Some(raw.clone()),
+        }],
+        repo_owners: vec![raw.clone()],
         message: None,
         error: None,
     }
@@ -133,6 +147,83 @@ fuzz_target!(|data: &[u8]| {
     assert_escaped(&dashboard_stored, &raw, &escaped, "dashboard stored user");
     // Поля репозиториев (path, http_url, ssh_url, languages, updated_label и data-атрибуты).
     assert_escaped(&dashboard_stored, &raw, &escaped, "dashboard stored repos");
+
+    // Организации: список, страница и настройки.
+    let organizations = OrganizationsTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: false,
+        organizations: vec![OrganizationCardView {
+            name: raw.clone(),
+            display_name: raw.clone(),
+            description: raw.clone(),
+            avatar_url: Some(raw.clone()),
+            avatar_initial: raw.clone(),
+            member_count: 1,
+            repo_count: 1,
+            role_label: Some(raw.clone()),
+        }],
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&organizations, &raw, &escaped, "organizations list");
+
+    let organization_page = OrganizationTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: false,
+        name: raw.clone(),
+        display_name: raw.clone(),
+        description: raw.clone(),
+        avatar_url: Some(raw.clone()),
+        org_initial: raw.clone(),
+        role_label: Some(raw.clone()),
+        can_manage: true,
+        can_create_repo: true,
+        repos: vec![entry.clone()],
+        members: vec![OrganizationMemberView {
+            username: raw.clone(),
+            role: raw.clone(),
+            role_label: raw.clone(),
+        }],
+        settings_url: raw.clone(),
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&organization_page, &raw, &escaped, "organization page");
+
+    let organization_settings = OrganizationSettingsTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: false,
+        name: raw.clone(),
+        display_name: raw.clone(),
+        description: raw.clone(),
+        avatar_url: Some(raw.clone()),
+        org_initial: raw.clone(),
+        members: vec![OrganizationSettingsMemberView {
+            username: raw.clone(),
+            role: raw.clone(),
+            role_label: raw.clone(),
+            is_self: true,
+        }],
+        available_users: vec![raw.clone()],
+        transfer_users: vec![raw.clone()],
+        can_delete: true,
+        can_transfer: true,
+        repo_count: 1,
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(
+        &organization_settings,
+        &raw,
+        &escaped,
+        "organization settings",
+    );
 
     // Страница настроек: имя, владелец, репозиторий, ветка, коллабораторы,
     // clone-URL и flash-сообщение.
@@ -578,6 +669,14 @@ fuzz_target!(|data: &[u8]| {
             mirror_result: Some("error".to_string()),
             mirror_error: Some(raw.clone()),
         }],
+        organizations: vec![AdminOrgView {
+            name: raw.clone(),
+            display_name: raw.clone(),
+            description: raw.clone(),
+            member_count: 1,
+            repo_count: 1,
+        }],
+        owners: vec![raw.clone()],
         mirror_interval: 60,
         message: Some(raw.clone()),
         error: Some(raw.clone()),

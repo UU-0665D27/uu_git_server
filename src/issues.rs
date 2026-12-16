@@ -175,6 +175,19 @@ pub fn can_modify_issue(
     issue_author: &str,
     is_admin: bool,
 ) -> bool {
+    can_modify_issue_as(user, owner, collaborators, issue_author, is_admin, false)
+}
+
+/// То же, но с явным флагом «участник организации-владельца».
+#[must_use]
+pub fn can_modify_issue_as(
+    user: Option<&str>,
+    owner: &str,
+    collaborators: &[String],
+    issue_author: &str,
+    is_admin: bool,
+    is_organization_member: bool,
+) -> bool {
     let Some(user) = user else {
         return false;
     };
@@ -184,6 +197,7 @@ pub fn can_modify_issue(
     user == owner
         || user == issue_author
         || is_admin
+        || is_organization_member
         || collaborators
             .iter()
             .any(|collaborator| collaborator == user)
@@ -202,6 +216,26 @@ pub fn can_edit_comment(
     is_admin: bool,
 ) -> bool {
     can_modify_issue(user, owner, collaborators, comment_author, is_admin)
+}
+
+/// То же для комментария, с явным флагом участника организации-владельца.
+#[must_use]
+pub fn can_edit_comment_as(
+    user: Option<&str>,
+    owner: &str,
+    collaborators: &[String],
+    comment_author: &str,
+    is_admin: bool,
+    is_organization_member: bool,
+) -> bool {
+    can_modify_issue_as(
+        user,
+        owner,
+        collaborators,
+        comment_author,
+        is_admin,
+        is_organization_member,
+    )
 }
 
 /// Разбирает hex-идентификатор комментария.
@@ -719,6 +753,43 @@ mod tests {
             &collaborators,
             "public",
             false
+        ));
+    }
+
+    #[test]
+    fn organization_members_can_moderate_issues() {
+        let collaborators: Vec<String> = Vec::new();
+        assert!(can_modify_issue_as(
+            Some("carol"),
+            "acme",
+            &collaborators,
+            "dave",
+            false,
+            true
+        ));
+        assert!(!can_modify_issue_as(
+            Some("carol"),
+            "acme",
+            &collaborators,
+            "dave",
+            false,
+            false
+        ));
+        assert!(can_edit_comment_as(
+            Some("carol"),
+            "acme",
+            &collaborators,
+            "dave",
+            false,
+            true
+        ));
+        assert!(!can_edit_comment_as(
+            Some("public"),
+            "acme",
+            &collaborators,
+            "public",
+            false,
+            true
         ));
     }
 

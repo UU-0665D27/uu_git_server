@@ -177,9 +177,21 @@ impl RepositoryMetadataManager {
         format!("{owner}/{repo}")
     }
 
-    /// Проверяет доступ к репозиторию по уже загруженным метаданным.
+    /// Проверяет доступ к репозиторию по уже загруженным метаданным
+    /// (владелец-пользователь, коллабораторы и публичность).
     #[must_use]
     pub fn metadata_allows(metadata: &RepositoryMetadata, owner: &str, user: Option<&str>) -> bool {
+        Self::metadata_allows_with_membership(metadata, owner, user, false)
+    }
+
+    /// То же, но с учётом членства в организации-владельце.
+    #[must_use]
+    pub fn metadata_allows_with_membership(
+        metadata: &RepositoryMetadata,
+        owner: &str,
+        user: Option<&str>,
+        owner_member: bool,
+    ) -> bool {
         if metadata.visibility == Visibility::Public {
             return true;
         }
@@ -192,7 +204,30 @@ impl RepositoryMetadataManager {
             return false;
         }
 
-        username == owner || metadata.collaborators.iter().any(|c| c == username)
+        username == owner || owner_member || metadata.collaborators.iter().any(|c| c == username)
+    }
+
+    /// Асинхронная проверка доступа с учётом организации-владельца и
+    /// администратора сайта (без повторной загрузки метаданных).
+    pub async fn metadata_access_allowed(
+        &self,
+        metadata: &RepositoryMetadata,
+        owner: &str,
+        user: Option<&str>,
+    ) -> bool {
+        if Self::metadata_allows(metadata, owner, user) {
+            return true;
+        }
+        let Some(username) = user else {
+            return false;
+        };
+        if username == "public" {
+            return false;
+        }
+        if crate::organizations::is_organization_member(&self.db, owner, username).await {
+            return true;
+        }
+        crate::auth::User::is_admin_user(&self.db, username).await
     }
 
     /// Загрузить метаданные репозитория.
@@ -452,14 +487,7 @@ impl RepositoryMetadataManager {
         user: Option<&str>,
     ) -> anyhow::Result<bool> {
         let metadata = self.get_metadata(owner, repo).await?;
-        if Self::metadata_allows(&metadata, owner, user) {
-            return Ok(true);
-        }
-        // Администратор читает все репозитории, включая скрытые.
-        let Some(username) = user else {
-            return Ok(false);
-        };
-        Ok(crate::auth::User::is_admin_user(&self.db, username).await)
+        Ok(self.metadata_access_allowed(&metadata, owner, user).await)
     }
 
     /// Настроено ли у репозитория зеркало (такие репозитории read-only).
@@ -680,6 +708,29 @@ mod tests {
             &public,
             "alice",
             Some("public")
+        ));
+    }
+
+    #[test]
+    fn organization_members_can_read_private_repositories() {
+        let private = metadata(Visibility::Private, &[]);
+        assert!(RepositoryMetadataManager::metadata_allows_with_membership(
+            &private,
+            "acme",
+            Some("alice"),
+            true
+        ));
+        assert!(!RepositoryMetadataManager::metadata_allows_with_membership(
+            &private,
+            "acme",
+            Some("alice"),
+            false
+        ));
+        assert!(!RepositoryMetadataManager::metadata_allows_with_membership(
+            &private,
+            "acme",
+            Some("public"),
+            true
         ));
     }
 

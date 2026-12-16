@@ -33,11 +33,43 @@ pub struct RepoEntry {
     pub http_url: String,
     pub ssh_url: String,
     pub is_private: bool,
-    pub is_owner: bool,
+    /// Роль/уровень доступа текущего пользователя в карточке репозитория.
+    pub access_label: String,
     pub languages: Vec<LanguageView>,
     pub languages_csv: String,
     pub updated_label: String,
     pub updated_ts: i64,
+}
+
+/// Карточка/ссылка организации в списках и сайдбаре.
+#[derive(Clone)]
+pub struct OrganizationCardView {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub avatar_url: Option<String>,
+    pub avatar_initial: String,
+    pub member_count: usize,
+    pub repo_count: usize,
+    /// Роль текущего пользователя (если он участник).
+    pub role_label: Option<String>,
+}
+
+/// Участник организации на странице организации.
+#[derive(Clone)]
+pub struct OrganizationMemberView {
+    pub username: String,
+    pub role: String,
+    pub role_label: String,
+}
+
+/// Участник организации на странице настроек.
+#[derive(Clone)]
+pub struct OrganizationSettingsMemberView {
+    pub username: String,
+    pub role: String,
+    pub role_label: String,
+    pub is_self: bool,
 }
 
 #[derive(Template)]
@@ -48,6 +80,62 @@ pub struct DashboardTemplate {
     pub is_admin: bool,
     pub repos: Vec<RepoEntry>,
     pub languages: Vec<String>,
+    pub organizations: Vec<OrganizationCardView>,
+    /// Куда можно создать репозиторий: сам пользователь и его организации.
+    pub repo_owners: Vec<String>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "gui/organizations.html")]
+pub struct OrganizationsTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub organizations: Vec<OrganizationCardView>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "gui/org.html")]
+pub struct OrganizationTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub avatar_url: Option<String>,
+    pub org_initial: String,
+    pub role_label: Option<String>,
+    pub can_manage: bool,
+    pub can_create_repo: bool,
+    pub repos: Vec<RepoEntry>,
+    pub members: Vec<OrganizationMemberView>,
+    pub settings_url: String,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "gui/org_settings.html")]
+pub struct OrganizationSettingsTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub avatar_url: Option<String>,
+    pub org_initial: String,
+    pub members: Vec<OrganizationSettingsMemberView>,
+    pub available_users: Vec<String>,
+    pub transfer_users: Vec<String>,
+    pub can_delete: bool,
+    pub can_transfer: bool,
+    pub repo_count: usize,
     pub message: Option<String>,
     pub error: Option<String>,
 }
@@ -528,6 +616,16 @@ pub struct AdminRepoView {
     pub mirror_error: Option<String>,
 }
 
+/// Организация в админ-панели.
+#[derive(Clone)]
+pub struct AdminOrgView {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub member_count: usize,
+    pub repo_count: usize,
+}
+
 #[derive(Template)]
 #[template(path = "gui/admin.html")]
 pub struct AdminTemplate {
@@ -535,6 +633,9 @@ pub struct AdminTemplate {
     pub avatar_initial: String,
     pub users: Vec<AdminUserView>,
     pub repos: Vec<AdminRepoView>,
+    pub organizations: Vec<AdminOrgView>,
+    /// Все существующие владельцы (пользователи и организации) для форм зеркал.
+    pub owners: Vec<String>,
     pub mirror_interval: u64,
     pub message: Option<String>,
     pub error: Option<String>,
@@ -614,7 +715,7 @@ mod tests {
             http_url: path.to_string(),
             ssh_url: path.to_string(),
             is_private: false,
-            is_owner: true,
+            access_label: path.to_string(),
             languages: vec![LanguageView {
                 name: path.to_string(),
                 percent: 100,
@@ -679,6 +780,17 @@ mod tests {
             is_admin: false,
             repos: vec![entry(payload)],
             languages: vec![payload.to_string()],
+            organizations: vec![OrganizationCardView {
+                name: payload.to_string(),
+                display_name: payload.to_string(),
+                description: payload.to_string(),
+                avatar_url: Some(payload.to_string()),
+                avatar_initial: payload.to_string(),
+                member_count: 1,
+                repo_count: 1,
+                role_label: Some(payload.to_string()),
+            }],
+            repo_owners: vec![payload.to_string()],
             message: Some(payload.to_string()),
             error: Some(payload.to_string()),
         }
@@ -827,6 +939,8 @@ mod tests {
             is_admin: false,
             repos: vec![entry(payload)],
             languages: vec![payload.to_string()],
+            organizations: Vec::new(),
+            repo_owners: Vec::new(),
             message: None,
             error: None,
         }
@@ -1414,6 +1528,14 @@ mod tests {
                 mirror_result: Some("error".to_string()),
                 mirror_error: Some(payload.to_string()),
             }],
+            organizations: vec![AdminOrgView {
+                name: payload.to_string(),
+                display_name: payload.to_string(),
+                description: payload.to_string(),
+                member_count: 1,
+                repo_count: 1,
+            }],
+            owners: vec![payload.to_string()],
             mirror_interval: 60,
             message: Some(payload.to_string()),
             error: Some(payload.to_string()),
@@ -1444,6 +1566,86 @@ mod tests {
         assert!(page.contains("action=\"/settings/password\""));
         assert!(page.contains("action=\"/settings/keys/delete\""));
         assert!(page.contains("action=\"/settings/gpg-keys/delete\""));
+    }
+
+    #[test]
+    fn organization_templates_escape_profile_and_members() {
+        let payload = r#"<img src=x onerror="alert(1)">"#;
+        let escaped = "&#60;img src=x onerror=&#34;alert(1)&#34;&#62;";
+        let list = OrganizationsTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: false,
+            organizations: vec![OrganizationCardView {
+                name: payload.to_string(),
+                display_name: payload.to_string(),
+                description: payload.to_string(),
+                avatar_url: Some(payload.to_string()),
+                avatar_initial: payload.to_string(),
+                member_count: 1,
+                repo_count: 2,
+                role_label: Some(payload.to_string()),
+            }],
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(list.contains(escaped));
+        assert!(!list.contains(payload));
+
+        let page = OrganizationTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: false,
+            name: payload.to_string(),
+            display_name: payload.to_string(),
+            description: payload.to_string(),
+            avatar_url: Some(payload.to_string()),
+            org_initial: payload.to_string(),
+            role_label: Some(payload.to_string()),
+            can_manage: true,
+            can_create_repo: true,
+            repos: vec![entry(payload)],
+            members: vec![OrganizationMemberView {
+                username: payload.to_string(),
+                role: payload.to_string(),
+                role_label: payload.to_string(),
+            }],
+            settings_url: payload.to_string(),
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(page.contains(escaped));
+        assert!(!page.contains(payload));
+
+        let settings = OrganizationSettingsTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            is_admin: false,
+            name: payload.to_string(),
+            display_name: payload.to_string(),
+            description: payload.to_string(),
+            avatar_url: Some(payload.to_string()),
+            org_initial: payload.to_string(),
+            members: vec![OrganizationSettingsMemberView {
+                username: payload.to_string(),
+                role: payload.to_string(),
+                role_label: payload.to_string(),
+                is_self: true,
+            }],
+            available_users: vec![payload.to_string()],
+            transfer_users: vec![payload.to_string()],
+            can_delete: true,
+            can_transfer: true,
+            repo_count: 1,
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(settings.contains(escaped));
+        assert!(!settings.contains(payload));
+        assert!(settings.contains("action=\"/org/"));
     }
 
     fn gpg_key_info(payload: &str) -> GpgKeyInfo {

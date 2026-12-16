@@ -27,6 +27,7 @@
 <div class="profile-tabs">
   <div class="profile-tabs-inner">
     <a class="tab active" href="/">Репозитории <span class="counter">{{ repos.len() }}</span></a>
+    <a class="tab" href="/organizations">Организации <span class="counter">{{ organizations.len() }}</span></a>
   </div>
 </div>
 
@@ -44,6 +45,25 @@
       {% endif %}
     </p>
     <div class="profile-count">Доступно репозиториев: {{ repos.len() }}</div>
+
+    <h2 class="org-side-title">Мои организации</h2>
+    {% if organizations.is_empty() %}
+      <p class="settings-hint">Вы пока не состоите в организациях.</p>
+    {% else %}
+      <ul class="collaborator-list org-members">
+        {% for org in organizations %}
+          <li>
+            <a href="/org/{{ org.name }}">{{ org.display_name }}</a>
+            {% if let Some(role) = org.role_label %}
+              <span class="badge badge-muted">{{ role }}</span>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+    <div class="settings-actions">
+      <a class="btn btn-sm" href="/organizations">Все организации</a>
+    </div>
   </aside>
 
   <section class="repo-area">
@@ -82,6 +102,12 @@
         <summary class="btn btn-primary">Новый</summary>
         <div class="new-repo-panel">
           <form method="post" action="/repos">
+            <label for="new-repo-owner">Владелец</label>
+            <select id="new-repo-owner" class="select" name="owner" style="width:100%;margin-bottom:10px">
+              {% for owner in repo_owners %}
+                <option value="{{ owner }}">{{ owner }}</option>
+              {% endfor %}
+            </select>
             <label for="new-repo-name">Имя репозитория</label>
             <input id="new-repo-name" type="text" name="name" required maxlength="100" placeholder="my-repo" autocomplete="off">
             <button type="submit" class="btn btn-primary btn-block">Создать репозиторий</button>
@@ -111,11 +137,7 @@
             <div class="repo-title">
               <a class="repo-name" href="/repo/{{ r.path }}">{{ r.path }}</a>
               <span class="badge">{% if r.is_private %}Скрытый{% else %}Публичный{% endif %}</span>
-              {% if r.is_owner %}
-                <span class="badge badge-muted">владелец</span>
-              {% else %}
-                <span class="badge badge-muted">только чтение</span>
-              {% endif %}
+              <span class="badge badge-muted">{{ r.access_label }}</span>
             </div>
             <div class="repo-meta">
               {% for lang in r.languages %}

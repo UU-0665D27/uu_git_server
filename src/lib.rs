@@ -9,6 +9,7 @@ pub mod git;
 pub mod gpg;
 pub mod issues;
 pub mod mirror;
+pub mod organizations;
 pub mod repo_meta;
 pub mod sec;
 pub mod ssh;

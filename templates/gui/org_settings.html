@@ -1,0 +1,196 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      <a class="top-user" href="/settings" title="Настройки пользователя">
+        <span class="mini-avatar">{{ avatar_initial }}</span>
+        {{ user }}
+      </a>
+      {% if is_admin %}
+        <a class="btn btn-sm" href="/admin">Админка</a>
+      {% endif %}
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sm">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="settings-page">
+  <div class="repo-breadcrumb">
+    <a href="/organizations">Организации</a>
+    <span>/</span>
+    <a href="/org/{{ name }}">{{ display_name }}</a>
+    <span>/</span>
+    <span>Настройки</span>
+  </div>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
+
+  <div class="settings-layout">
+    <aside class="settings-nav">
+      <a class="settings-nav-item active" href="#profile">Профиль</a>
+      <div class="settings-nav-group">Участники</div>
+      <a class="settings-nav-item" href="#members">Роли и доступ</a>
+      <a class="settings-nav-item" href="#transfer">Передача</a>
+      <div class="settings-nav-group">Организация</div>
+      <a class="settings-nav-item" href="#danger">Удаление</a>
+    </aside>
+
+    <main class="settings-main">
+      <h1>{{ display_name }}</h1>
+
+      <section id="profile" class="settings-box">
+        <h2>Профиль организации</h2>
+        <div class="settings-row">
+          <div>
+            <div class="settings-label">Адрес</div>
+            <div class="settings-hint">@{{ name }} · репозитории: {{ repo_count }}</div>
+          </div>
+        </div>
+        <form class="settings-form" method="post" action="/org/{{ name }}/settings/profile">
+          <div class="settings-field">
+            <label for="org-display-name">Отображаемое название</label>
+            <input id="org-display-name" name="display_name" type="text" maxlength="100" value="{{ display_name }}" autocomplete="off">
+          </div>
+          <div class="settings-field">
+            <label for="org-description">Описание</label>
+            <textarea id="org-description" name="description" rows="4" maxlength="2000">{{ description }}</textarea>
+          </div>
+          <div class="settings-field">
+            <label for="org-avatar">URL аватара (http/https, пусто — убрать)</label>
+            <input id="org-avatar" name="avatar_url" type="url" maxlength="500" value="{% if let Some(url) = avatar_url %}{{ url }}{% endif %}" autocomplete="off">
+          </div>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary">Сохранить профиль</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="members" class="settings-box">
+        <h2>Участники и роли</h2>
+        <p class="settings-hint">
+          Владелец управляет организацией и ролями, администратор — участниками и репозиториями
+          (кроме владельцев), участник может читать приватные репозитории и пушить в репозитории
+          организации. Последнего владельца нельзя снять или удалить.
+        </p>
+        <table class="admin-table">
+          <thead>
+            <tr><th>Пользователь</th><th>Роль</th><th>Действия</th></tr>
+          </thead>
+          <tbody>
+            {% for member in members %}
+            <tr>
+              <td><span class="admin-mono">{{ member.username }}</span>{% if member.is_self %} <span class="badge badge-muted">это вы</span>{% endif %}</td>
+              <td>
+                <form class="admin-inline" method="post" action="/org/{{ name }}/settings/members/role">
+                  <input type="hidden" name="username" value="{{ member.username }}">
+                  <select class="select" name="role" aria-label="Роль">
+                    <option value="owner"{% if member.role == "owner" %} selected{% endif %}>владелец</option>
+                    <option value="admin"{% if member.role == "admin" %} selected{% endif %}>администратор</option>
+                    <option value="member"{% if member.role == "member" %} selected{% endif %}>участник</option>
+                  </select>
+                  <button type="submit" class="btn btn-sm">Изменить</button>
+                </form>
+              </td>
+              <td>
+                <form class="admin-inline" method="post" action="/org/{{ name }}/settings/members/remove">
+                  <input type="hidden" name="username" value="{{ member.username }}">
+                  <button type="submit" class="btn btn-sm btn-danger">Удалить</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+
+        <h3>Добавить участника</h3>
+        {% if available_users.is_empty() %}
+          <p class="settings-hint">Нет пользователей, которых можно добавить.</p>
+        {% else %}
+          <form class="settings-form" method="post" action="/org/{{ name }}/settings/members/add">
+            <div class="settings-field">
+              <label for="org-add-member">Пользователь</label>
+              <div class="mirror-branch-add-row">
+                <select id="org-add-member" class="select" name="username" required>
+                  {% for u in available_users %}
+                    <option value="{{ u }}">{{ u }}</option>
+                  {% endfor %}
+                </select>
+                <select class="select" name="role" aria-label="Роль">
+                  <option value="member">участник</option>
+                  <option value="admin">администратор</option>
+                  <option value="owner">владелец</option>
+                </select>
+                <button type="submit" class="btn btn-primary">Добавить</button>
+              </div>
+            </div>
+          </form>
+        {% endif %}
+      </section>
+
+      <section id="transfer" class="settings-box">
+        <h2>Передача организации</h2>
+        <p class="settings-hint">
+          Новый владелец станет единственным владельцем организации, а прежние владельцы будут
+          понижены до администраторов. Адреса репозиториев <code>{{ name }}/repo</code> не изменятся.
+        </p>
+        {% if can_transfer %}
+          {% if transfer_users.is_empty() %}
+            <p class="settings-hint">Нет других пользователей для передачи.</p>
+          {% else %}
+            <form class="settings-form" method="post" action="/org/{{ name }}/settings/transfer" onsubmit="return confirm('Передать организацию {{ name }}?')">
+              <div class="settings-field">
+                <label for="org-transfer-owner">Новый владелец</label>
+                <div class="mirror-branch-add-row">
+                  <select id="org-transfer-owner" name="new_owner" required>
+                    {% for u in transfer_users %}
+                      <option value="{{ u }}">{{ u }}</option>
+                    {% endfor %}
+                  </select>
+                  <button type="submit" class="btn btn-danger">Передать</button>
+                </div>
+              </div>
+            </form>
+          {% endif %}
+        {% else %}
+          <p class="settings-hint">Передать организацию может только владелец или администратор сайта.</p>
+        {% endif %}
+      </section>
+
+      <section id="danger" class="settings-box settings-danger">
+        <h2>Удаление организации</h2>
+        <p class="settings-hint">
+          {% if repo_count > 0 %}
+            Нельзя удалить организацию, пока в ней есть репозитории ({{ repo_count }}): сначала
+            перенесите или удалите их.
+          {% else %}
+            Действие необратимо: документ организации будет удалён.
+          {% endif %}
+        </p>
+        {% if can_delete %}
+          <form class="settings-form" method="post" action="/org/{{ name }}/settings/delete">
+            <div class="settings-field">
+              <label for="org-delete-confirm">Введите <code>{{ name }}</code> для подтверждения</label>
+              <input id="org-delete-confirm" name="confirm" type="text" autocomplete="off" required>
+            </div>
+            <div class="settings-actions">
+              <button type="submit" class="btn btn-danger"{% if repo_count > 0 %} disabled{% endif %}>Удалить организацию</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="settings-hint">Удалить организацию может только владелец или администратор сайта.</p>
+        {% endif %}
+      </section>
+    </main>
+  </div>
+</div>
+{% endblock %}

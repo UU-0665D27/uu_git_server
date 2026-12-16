@@ -68,8 +68,8 @@
     <form class="admin-form" method="post" action="/admin/mirrors">
       <div class="admin-inline">
         <select class="select" name="owner" required aria-label="Владелец">
-          {% for u in users %}
-            <option value="{{ u.username }}">{{ u.username }}</option>
+          {% for owner in owners %}
+            <option value="{{ owner }}">{{ owner }}</option>
           {% endfor %}
         </select>
         <input name="repo" placeholder="имя репозитория" required maxlength="100" autocomplete="off">
@@ -206,6 +206,36 @@
         {% endfor %}
       </tbody>
     </table>
+  </section>
+
+  <section class="admin-card">
+    <h2>Организации ({{ organizations.len() }})</h2>
+    {% if organizations.is_empty() %}
+      <div class="admin-muted">Организаций пока нет.</div>
+    {% else %}
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>Имя</th>
+            <th>Название</th>
+            <th>Описание</th>
+            <th>Участники</th>
+            <th>Репозитории</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for org in organizations %}
+          <tr>
+            <td><a href="/org/{{ org.name }}"><span class="admin-mono">{{ org.name }}</span></a></td>
+            <td>{{ org.display_name }}</td>
+            <td>{{ org.description }}</td>
+            <td>{{ org.member_count }}</td>
+            <td>{{ org.repo_count }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
   </section>
 
   <section class="admin-card">

@@ -117,10 +117,11 @@ async fn check_authorization(
     }
 
     if is_push {
-        if auth.username != owner {
+        if !crate::organizations::can_push_to_owner(&crate::db::get(), owner, &auth.username).await
+        {
             warn!(%addr, user = %auth.username, owner = %owner, repo = %repo_name, "Forbidden: push access denied");
             return Err(HandlerError::Forbidden(
-                "Push access denied: you are not the repository owner",
+                "Push access denied: you are not the repository owner or organization member",
             ));
         }
         // Зеркала read-only: их обновляет только планировщик.

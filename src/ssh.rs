@@ -313,13 +313,15 @@ impl server::Handler for Handler {
             return Ok(());
         }
 
-        // push только owner и никогда в зеркало
+        // push только владельцу/участнику организации и никогда в зеркало
         let is_mirror = service == "receive-pack"
             && metadata_mgr
                 .is_mirror(owner, repo_name)
                 .await
                 .unwrap_or(false);
-        if let Some(message) = push_denial(service, &user, owner, is_mirror) {
+        let can_push = service != "receive-pack"
+            || crate::organizations::can_push_to_owner(&crate::db::get(), owner, &user).await;
+        if let Some(message) = push_denial(service, is_mirror, can_push) {
             warn!(
                 "push denied: user={} owner={} repo={} ({message})",
                 user, owner, repo
@@ -490,15 +492,16 @@ impl server::Handler for Handler {
     }
 }
 
-/// Чистая проверка запрета push: только владелец, не `public` и не зеркало.
-fn push_denial(service: &str, user: &str, owner: &str, is_mirror: bool) -> Option<&'static str> {
+/// Чистая проверка запрета push: `can_write` уже учитывает владельца
+/// пользователя или членство в организации (и запрещает `public`).
+fn push_denial(service: &str, is_mirror: bool, can_write: bool) -> Option<&'static str> {
     if service != "receive-pack" {
         return None;
     }
     if is_mirror {
         Some("Push denied: repository is a read-only mirror")
-    } else if user == "public" || user != owner {
-        Some("Push access denied: not the repository owner")
+    } else if !can_write {
+        Some("Push access denied: not the repository owner or organization member")
     } else {
         None
     }
@@ -698,26 +701,16 @@ mod tests {
     #[test]
     fn public_cannot_push_to_foreign_repositories() {
         assert_eq!(
-            push_denial("receive-pack", "public", "alice", false),
-            Some("Push access denied: not the repository owner")
-        );
-        // Псевдопользователь public не может пушить даже в репозиторий с owner=public.
-        assert_eq!(
-            push_denial("receive-pack", "public", "public", false),
-            Some("Push access denied: not the repository owner")
+            push_denial("receive-pack", false, false),
+            Some("Push access denied: not the repository owner or organization member")
         );
         // Чтение (upload-pack) не блокируется проверкой push.
-        assert_eq!(push_denial("upload-pack", "public", "alice", false), None);
-        // Владелец может пушить в свой обычный репозиторий, но не в зеркало.
-        assert_eq!(push_denial("receive-pack", "alice", "alice", false), None);
+        assert_eq!(push_denial("upload-pack", false, false), None);
+        // Владелец/участник организации может пушить, но не в зеркало.
+        assert_eq!(push_denial("receive-pack", false, true), None);
         assert_eq!(
-            push_denial("receive-pack", "alice", "alice", true),
+            push_denial("receive-pack", true, true),
             Some("Push denied: repository is a read-only mirror")
-        );
-        // Чужой пользователь тоже не может пушить.
-        assert_eq!(
-            push_denial("receive-pack", "bob", "alice", false),
-            Some("Push access denied: not the repository owner")
         );
     }
 

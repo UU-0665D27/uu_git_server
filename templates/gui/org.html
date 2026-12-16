@@ -1,0 +1,133 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="profile-tabs">
+  <div class="profile-tabs-inner">
+    <a class="tab" href="/">Репозитории</a>
+    <a class="tab" href="/organizations">Организации</a>
+  </div>
+</div>
+
+<main class="profile-layout">
+  <aside class="profile-sidebar">
+    {% if let Some(url) = avatar_url %}
+      <img class="avatar org-avatar-img" src="{{ url }}" alt="Аватар {{ display_name }}">
+    {% else %}
+      <div class="avatar">{{ org_initial }}</div>
+    {% endif %}
+    <h1 class="profile-name">{{ display_name }}</h1>
+    <div class="profile-count">@{{ name }}</div>
+    {% if let Some(role) = role_label %}
+      <p class="profile-bio"><span class="badge badge-muted">{{ role }}</span></p>
+    {% endif %}
+    {% if !description.is_empty() %}
+      <p class="profile-bio">{{ description }}</p>
+    {% endif %}
+    <div class="profile-count">Репозиториев: {{ repos.len() }} · участников: {{ members.len() }}</div>
+    {% if can_manage %}
+      <div class="settings-actions">
+        <a class="btn btn-sm" href="{{ settings_url }}">Настройки организации</a>
+      </div>
+    {% endif %}
+
+    <h2 class="org-side-title">Участники</h2>
+    <ul class="collaborator-list org-members">
+      {% for member in members %}
+        <li>
+          {{ member.username }}
+          <span class="badge badge-muted">{{ member.role_label }}</span>
+        </li>
+      {% endfor %}
+    </ul>
+  </aside>
+
+  <section class="repo-area">
+    {% if let Some(msg) = message %}
+      <div class="flash flash-success">{{ msg }}</div>
+    {% endif %}
+    {% if let Some(err) = error %}
+      <div class="flash flash-error">{{ err }}</div>
+    {% endif %}
+
+    <div class="repo-toolbar">
+      <h2 class="org-repos-title">Репозитории</h2>
+      {% if can_create_repo %}
+      <details class="new-repo-menu">
+        <summary class="btn btn-primary">Новый репозиторий</summary>
+        <div class="new-repo-panel">
+          <form method="post" action="/org/{{ name }}/repos">
+            <label for="org-new-repo-name">Имя репозитория в {{ name }}</label>
+            <input id="org-new-repo-name" type="text" name="name" required maxlength="100" placeholder="my-repo" autocomplete="off">
+            <button type="submit" class="btn btn-primary btn-block">Создать репозиторий</button>
+          </form>
+        </div>
+      </details>
+      {% endif %}
+    </div>
+
+    {% if repos.is_empty() %}
+      <div class="empty-state">В организации пока нет доступных репозиториев.</div>
+    {% else %}
+      <div class="repo-list">
+        {% for r in repos %}
+        <article class="repo-row">
+          <div class="repo-main">
+            <div class="repo-title">
+              <a class="repo-name" href="/repo/{{ r.path }}">{{ r.path }}</a>
+              <span class="badge">{% if r.is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+              <span class="badge badge-muted">{{ r.access_label }}</span>
+            </div>
+            <div class="repo-meta">
+              {% for lang in r.languages %}
+                <span class="lang"><span class="lang-dot" data-lang="{{ lang.name }}"></span>{{ lang.name }} <span class="lang-percent">{{ lang.percent }}%</span></span>
+              {% endfor %}
+              <span>{{ r.updated_label }}</span>
+            </div>
+          </div>
+          <div class="repo-actions">
+            <details class="code-menu">
+              <summary class="btn btn-sm">Клонировать</summary>
+              <div class="code-panel">
+                <div class="clone-label">HTTP</div>
+                <div class="clone-row">
+                  <input type="text" readonly value="git clone {{ r.http_url }}" aria-label="HTTP clone URL">
+                  <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+                </div>
+                <div class="clone-label">SSH</div>
+                <div class="clone-row">
+                  <input type="text" readonly value="git clone {{ r.ssh_url }}" aria-label="SSH clone URL">
+                  <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+</main>
+{% endblock %}

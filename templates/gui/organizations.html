@@ -1,0 +1,104 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="profile-tabs">
+  <div class="profile-tabs-inner">
+    <a class="tab" href="/">Репозитории</a>
+    <a class="tab active" href="/organizations">Организации</a>
+  </div>
+</div>
+
+<main class="org-page">
+  <h1>Организации</h1>
+  <p class="admin-subtitle">Организации владеют репозиториями по адресам <code>org/repo</code>.</p>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
+
+  {% if let Some(_) = user %}
+    <section class="admin-card">
+      <h2>Создать организацию</h2>
+      <form class="settings-form" method="post" action="/organizations">
+        <div class="settings-field">
+          <label for="org-name">Имя (латиница, цифры, '-', '_', '.', будет приведено к нижнему регистру)</label>
+          <input id="org-name" name="name" type="text" required maxlength="64" placeholder="acme" autocomplete="off">
+        </div>
+        <div class="settings-field">
+          <label for="org-display-name">Отображаемое название (необязательно)</label>
+          <input id="org-display-name" name="display_name" type="text" maxlength="100" placeholder="Acme Corp" autocomplete="off">
+        </div>
+        <div class="settings-field">
+          <label for="org-description">Описание</label>
+          <textarea id="org-description" name="description" rows="3" maxlength="2000"></textarea>
+        </div>
+        <div class="settings-field">
+          <label for="org-avatar">URL аватара (http/https, необязательно)</label>
+          <input id="org-avatar" name="avatar_url" type="url" maxlength="500" placeholder="https://example.com/avatar.png" autocomplete="off">
+        </div>
+        <div class="settings-actions">
+          <button type="submit" class="btn btn-primary">Создать организацию</button>
+        </div>
+      </form>
+    </section>
+  {% endif %}
+
+  {% if organizations.is_empty() %}
+    <div class="empty-state">Организаций пока нет.</div>
+  {% else %}
+    <div class="org-list">
+      {% for org in organizations %}
+      <article class="org-card">
+        {% if let Some(url) = org.avatar_url %}
+          <img class="org-avatar-img" src="{{ url }}" alt="Аватар {{ org.display_name }}">
+        {% else %}
+          <div class="org-avatar">{{ org.avatar_initial }}</div>
+        {% endif %}
+        <div class="org-card-body">
+          <div class="org-card-title">
+            <a href="/org/{{ org.name }}">{{ org.display_name }}</a>
+            <span class="admin-muted">@{{ org.name }}</span>
+            {% if let Some(role) = org.role_label %}
+              <span class="badge badge-muted">{{ role }}</span>
+            {% endif %}
+          </div>
+          {% if !org.description.is_empty() %}
+            <p class="profile-bio">{{ org.description }}</p>
+          {% endif %}
+          <div class="repo-meta">
+            <span>участников: {{ org.member_count }}</span>
+            <span>репозиториев: {{ org.repo_count }}</span>
+          </div>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+  {% endif %}
+</main>
+{% endblock %}

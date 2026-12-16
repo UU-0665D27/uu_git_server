@@ -157,6 +157,39 @@
     }
     .profile-bio { margin: 8px 0 16px; color: var(--muted); }
     .profile-count { color: var(--muted); font-size: 13px; }
+    .org-side-title { margin: 24px 0 4px; font-size: 15px; }
+    .org-page { max-width: 1280px; margin: 0 auto; padding: 24px 24px 72px; }
+    .org-page h1 { margin: 0 0 4px; font-size: 24px; font-weight: 400; }
+    .org-list { display: flex; flex-direction: column; gap: 12px; }
+    .org-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 16px;
+      padding: 16px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .org-avatar, .org-avatar-img {
+      width: 56px;
+      height: 56px;
+      flex: 0 0 56px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, #8250df, #0969da);
+      color: #fff;
+      font-size: 24px;
+      font-weight: 600;
+    }
+    .org-avatar-img { object-fit: cover; border: 1px solid rgba(31, 35, 40, 0.15); }
+    .org-avatar-img.avatar { max-width: none; width: 100%; aspect-ratio: 1; font-size: 0; }
+    .org-card-body { min-width: 0; }
+    .org-card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
+    .org-card-title a { color: var(--fg); }
+    .org-card-title .admin-muted { font-weight: 400; }
+    .org-members li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border-muted); }
+    .org-members li:first-child { border-top: 0; }
+    .org-repos-title { margin: 0; font-size: 18px; font-weight: 400; }
 
     .repo-area { min-width: 0; }
     .repo-toolbar {
