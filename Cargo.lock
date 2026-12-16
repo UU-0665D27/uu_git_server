@@ -5925,6 +5925,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "getrandom 0.4.4",
  "gix",
  "gix-object",
  "gix-pack",

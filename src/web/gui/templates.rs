@@ -1421,6 +1421,8 @@ mod tests {
         .render_or_500();
         assert!(admin.contains(escaped));
         assert!(!admin.contains(payload));
+        assert!(admin.contains("action=\"/admin/mirrors/auto\""));
+        assert!(admin.contains("action=\"/admin/mirrors\""));
     }
 
     #[test]

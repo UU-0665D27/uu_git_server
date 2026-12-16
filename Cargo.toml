@@ -19,6 +19,7 @@ gix-object = "0.67.0"
 gix-packetline = "0.24.2"
 gix-protocol = { version = "0.69.0", features = ["handshake"] }
 gix-ref = "0.70.0"
+getrandom = "0.4.4"
 landlock = "0.4.8"
 libc = "0.2.191"
 # 3.10.0 — последняя версия драйвера с rustls/ring по умолчанию;

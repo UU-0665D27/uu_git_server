@@ -43,6 +43,8 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gix::bstr::ByteSlice;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -195,6 +197,7 @@ fn admin_routes() -> Router<Config> {
             post(admin_remove_key),
         )
         .route("/admin/mirrors", post(admin_create_mirror_repo))
+        .route("/admin/mirrors/auto", post(admin_create_auto_mirror_repo))
         .route(
             "/admin/repos/{owner}/{repo}/delete",
             post(admin_delete_repo),
@@ -4607,6 +4610,21 @@ struct CreateMirrorRepoForm {
     sync_all_branches: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CreateAutoMirrorRepoForm {
+    url: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    interval_minutes: Option<String>,
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    sync_all_branches: Option<String>,
+}
+
 async fn validate_new_mirror_target(owner: &str, repo: &str) -> Result<(String, String), String> {
     let owner = owner.trim();
     if !is_valid_username(owner) || owner == "public" {
@@ -4629,21 +4647,39 @@ async fn validate_new_mirror_target(owner: &str, repo: &str) -> Result<(String, 
     }
 }
 
-fn build_mirror_config_from_form(form: &CreateMirrorRepoForm) -> Result<MirrorConfig, String> {
-    let url = validate_mirror_url(&form.url)?;
-    let interval_minutes = parse_mirror_interval(form.interval_minutes.as_deref())?;
+fn build_mirror_config(
+    url_raw: &str,
+    username: &str,
+    password: &str,
+    interval_minutes_raw: Option<&str>,
+    enabled: bool,
+    sync_all_branches: bool,
+) -> Result<MirrorConfig, String> {
+    let url = validate_mirror_url(url_raw)?;
+    let interval_minutes = parse_mirror_interval(interval_minutes_raw)?;
     Ok(MirrorConfig {
         url,
-        username: form.username.trim().to_string(),
-        password: form.password.clone(),
-        enabled: form.enabled.is_some(),
-        sync_all_branches: form.sync_all_branches.is_some(),
+        username: username.trim().to_string(),
+        password: password.to_string(),
+        enabled,
+        sync_all_branches,
         branches: Vec::new(),
         interval_minutes,
         last_sync_at: None,
         last_result: None,
         last_error: None,
     })
+}
+
+fn build_mirror_config_from_form(form: &CreateMirrorRepoForm) -> Result<MirrorConfig, String> {
+    build_mirror_config(
+        &form.url,
+        &form.username,
+        &form.password,
+        form.interval_minutes.as_deref(),
+        form.enabled.is_some(),
+        form.sync_all_branches.is_some(),
+    )
 }
 
 async fn admin_create_mirror_repo(
@@ -4713,6 +4749,180 @@ async fn admin_create_mirror_repo(
             None,
             Some(&format!(
                 "Зеркало {owner}/{repo} создано, но синхронизация не удалась: {e:#}"
+            )),
+        ),
+    }
+}
+
+fn parse_auto_mirror_target(raw_url: &str) -> Result<(String, String), String> {
+    let url = validate_mirror_url(raw_url)?;
+    let parsed =
+        gix::url::parse(url.as_str()).map_err(|e| format!("Не удалось разобрать URL: {e}"))?;
+    if !matches!(
+        parsed.scheme,
+        gix::url::Scheme::Http | gix::url::Scheme::Https
+    ) {
+        return Err(
+            "Автоматическое создание поддерживает только http(s)-URL вида https://хост/пользователь/репозиторий"
+                .to_string(),
+        );
+    }
+    if parsed.host.as_deref().is_none_or(str::is_empty) {
+        return Err("В URL отсутствует хост".to_string());
+    }
+    let path = parsed.path_query_fragment().path;
+    let path = path
+        .to_str()
+        .map_err(|_| "Путь URL не является корректным UTF-8".to_string())?;
+    let mut segments = path.trim_matches('/').split('/');
+    let owner = segments
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| "В URL нет пользователя и репозитория".to_string())?;
+    let repo_segment = segments
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| "В URL нет имени репозитория".to_string())?;
+    if segments.next().is_some() {
+        return Err(
+            "URL должен содержать путь ровно из двух сегментов: /пользователь/репозиторий"
+                .to_string(),
+        );
+    }
+    let repo = repo_segment
+        .strip_suffix(".git")
+        .filter(|stripped| !stripped.is_empty())
+        .unwrap_or(repo_segment);
+    validate_username(owner)
+        .map_err(|message| format!("Недопустимый пользователь в URL: {message}"))?;
+    if !is_valid_repo_name(repo) {
+        return Err(
+            "Имя репозитория в URL должно содержать только латинские буквы, цифры, '-', '_' и '.'"
+                .to_string(),
+        );
+    }
+    Ok((owner.to_string(), repo.to_string()))
+}
+
+const AUTO_USER_PASSWORD_BYTES: usize = 24;
+
+fn generate_auto_user_password() -> Result<String, String> {
+    let mut bytes = [0u8; AUTO_USER_PASSWORD_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("Не удалось сгенерировать случайный пароль: {e}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+async fn ensure_auto_mirror_owner(owner: &str) -> Result<Option<String>, String> {
+    let db = crate::db::get();
+    match User::load(&db, owner).await {
+        Ok(Some(_)) => Ok(None),
+        Ok(None) => {
+            let password = generate_auto_user_password()?;
+            match User::create_with_role(&db, owner, &password, false).await {
+                Ok(_) => {
+                    info!("Auto-created user '{owner}' for mirror repository");
+                    Ok(Some(password))
+                }
+                Err(e) => {
+                    warn!("Failed to auto-create user '{owner}': {e}");
+                    Err("Не удалось создать пользователя-владельца".to_string())
+                }
+            }
+        }
+        Err(e) => {
+            warn!("Failed to check mirror owner '{owner}': {e}");
+            Err("Не удалось проверить владельца".to_string())
+        }
+    }
+}
+
+async fn admin_create_auto_mirror_repo(
+    AuthUser(admin): AuthUser,
+    State(config): State<Config>,
+    Form(form): Form<CreateAutoMirrorRepoForm>,
+) -> Response {
+    if let Err(response) = require_admin(&admin).await {
+        return response;
+    }
+    let (owner, repo) = match parse_auto_mirror_target(&form.url) {
+        Ok(target) => target,
+        Err(message) => return admin_redirect(None, Some(&message)),
+    };
+    let mirror = match build_mirror_config(
+        &form.url,
+        &form.username,
+        &form.password,
+        form.interval_minutes.as_deref(),
+        form.enabled.is_some(),
+        form.sync_all_branches.is_some(),
+    ) {
+        Ok(mirror) => mirror,
+        Err(message) => return admin_redirect(None, Some(&message)),
+    };
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    if repo_exists(&config, &owner, &repo) {
+        return admin_redirect(
+            None,
+            Some(&format!("Репозиторий {owner}/{repo} уже существует")),
+        );
+    }
+    match metadata_mgr.has_metadata(&owner, &repo).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return admin_redirect(
+                None,
+                Some(&format!("Репозиторий {owner}/{repo} уже существует")),
+            );
+        }
+        Err(e) => {
+            warn!("Failed to check metadata for {owner}/{repo}: {e}");
+            return admin_redirect(None, Some("Не удалось проверить метаданные репозитория"));
+        }
+    }
+
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    if let Err(e) = create_bare_repo(&repo_path) {
+        warn!("Failed to create mirror repository {owner}/{repo}: {e}");
+        return admin_redirect(None, Some("Не удалось создать каталог репозитория"));
+    }
+    if let Err(e) = metadata_mgr.set_mirror(&owner, &repo, &mirror).await {
+        warn!("Failed to save mirror settings for {owner}/{repo}: {e}");
+        if let Err(error) = std::fs::remove_dir_all(&repo_path) {
+            warn!("Failed to clean up {owner}/{repo} after metadata error: {error}");
+        }
+        let _ = metadata_mgr.delete_metadata(&owner, &repo).await;
+        return admin_redirect(None, Some("Не удалось сохранить настройки зеркала"));
+    }
+    info!(
+        "Created mirror repository {owner}/{repo} from {}",
+        mirror.url
+    );
+
+    let user_note = match ensure_auto_mirror_owner(&owner).await {
+        Ok(Some(password)) => format!("Пользователь {owner} создан, пароль: {password}. "),
+        Ok(None) => String::new(),
+        Err(message) => {
+            if let Err(error) = std::fs::remove_dir_all(&repo_path) {
+                warn!("Failed to clean up {owner}/{repo} after user creation error: {error}");
+            }
+            let _ = metadata_mgr.delete_metadata(&owner, &repo).await;
+            return admin_redirect(None, Some(&message));
+        }
+    };
+
+    match mirror::sync_now(&config.general.repos_base, &owner, &repo).await {
+        Ok(summary) => admin_redirect(
+            Some(&format!(
+                "{user_note}Зеркало {owner}/{repo} создано и синхронизировано: {summary}"
+            )),
+            None,
+        ),
+        Err(e) => admin_redirect(
+            None,
+            Some(&format!(
+                "{user_note}Зеркало {owner}/{repo} создано, но синхронизация не удалась: {e:#}"
             )),
         ),
     }
@@ -4797,6 +5007,57 @@ mod tests {
         bad_url.url = "https://example.com/repo.git".to_string();
         bad_url.interval_minutes = Some("0".to_string());
         assert!(build_mirror_config_from_form(&bad_url).is_err());
+    }
+
+    #[test]
+    fn parses_auto_mirror_owner_and_repo_from_http_url() {
+        assert_eq!(
+            parse_auto_mirror_target("https://example.com/alice/project").unwrap(),
+            ("alice".to_string(), "project".to_string())
+        );
+        assert_eq!(
+            parse_auto_mirror_target(" https://example.com/alice/project.git ").unwrap(),
+            ("alice".to_string(), "project".to_string())
+        );
+        assert_eq!(
+            parse_auto_mirror_target("http://example.com/alice/project/?x=1#frag").unwrap(),
+            ("alice".to_string(), "project".to_string())
+        );
+        assert_eq!(
+            parse_auto_mirror_target("https://example.com/alice/project/").unwrap(),
+            ("alice".to_string(), "project".to_string())
+        );
+
+        for bad in [
+            "https://example.com/alice",
+            "https://example.com/alice/repo/extra",
+            "https://example.com/",
+            "https://example.com/public/repo",
+            "https://example.com/../repo",
+            "https://example.com/alice/repo name",
+            "ssh://example.com/alice/repo",
+            "/local/alice/repo",
+            "",
+        ] {
+            assert!(
+                parse_auto_mirror_target(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn generates_strong_random_auto_user_password() {
+        let first = generate_auto_user_password().unwrap();
+        let second = generate_auto_user_password().unwrap();
+        assert!(first.len() > 12);
+        assert!(second.len() > 12);
+        assert_ne!(first, second);
+        assert!(
+            first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        );
     }
 
     #[test]

@@ -31,7 +31,36 @@
   {% endif %}
 
   <section class="admin-card">
-    <h2>Новый репозиторий-зеркало</h2>
+    <h2>Зеркало автоматически по URL</h2>
+    <p class="admin-muted" style="margin:0 0 12px">
+      Владелец и имя репозитория берутся из пути URL:
+      <code>https://хост/пользователь/репозиторий</code> (суффикс <code>.git</code> отбрасывается).
+      Если такого пользователя ещё нет, он создаётся автоматически с сильным случайным паролем;
+      пароль показывается один раз после создания.
+    </p>
+    <form class="admin-form" method="post" action="/admin/mirrors/auto">
+      <div class="admin-inline">
+        <input name="url" placeholder="https://example.com/owner/repo.git" required style="min-width:340px" autocomplete="off">
+      </div>
+      <div class="admin-inline" style="margin-top:8px">
+        <input name="username" placeholder="логин upstream (необязательно)" autocomplete="off">
+        <input name="password" type="password" placeholder="пароль или токен upstream (необязательно)" autocomplete="new-password">
+        <input name="interval_minutes" type="number" min="1" placeholder="интервал, мин ({{ mirror_interval }})" style="min-width:190px">
+      </div>
+      <div class="admin-inline" style="margin-top:8px">
+        <label class="settings-checkbox">
+          <input type="checkbox" name="enabled" value="on" checked> обновлять по таймеру
+        </label>
+        <label class="settings-checkbox">
+          <input type="checkbox" name="sync_all_branches" value="on" checked> все ветки upstream
+        </label>
+        <button type="submit" class="btn btn-primary">Создать автоматически</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="admin-card">
+    <h2>Новый репозиторий-зеркало вручную</h2>
     <p class="admin-muted" style="margin:0 0 12px">
       Создаёт bare-репозиторий и сразу загружает upstream по ссылке.
       Дальше зеркало обновляется по расписанию (или вручную); push в него запрещён.
