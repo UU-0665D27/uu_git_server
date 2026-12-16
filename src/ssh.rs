@@ -4,16 +4,19 @@ use crate::{
 };
 use bytes::Bytes;
 use russh::{
-    Channel, ChannelId, Preferred, kex,
+    Channel, ChannelId, Preferred, cipher, kex,
     keys::{PrivateKey, key::safe_rng, ssh_key::LineEnding},
     mac,
-    server::{self, Auth, Msg, Server as _, Session},
+    server::{self, Auth, Msg, Session},
 };
 use std::{
     borrow::Cow,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -63,10 +66,12 @@ pub fn parse_git_command(cmd: &str) -> Option<(&'static str, String)> {
     Some((service, format!("{owner}/{repo}")))
 }
 
-/// Настройки SSH-алгоритмов: только постквантовые гибридные KEX и ETM-MAC.
+/// Настройки SSH-алгоритмов: только постквантовые гибридные KEX, AEAD-шифр
+/// AES-256-GCM и ETM-MAC.
 ///
-/// Классические curve25519-sha256/curve25519-sha256@libssh.org и
-/// encrypt-and-MAC hmac-sha2-512/hmac-sha2-256 намеренно исключены.
+/// Классические curve25519-sha256/curve25519-sha256@libssh.org,
+/// encrypt-and-MAC hmac-sha2-512/hmac-sha2-256 и chacha20-poly1305
+/// намеренно исключены.
 fn ssh_preferred() -> Preferred {
     let mut preferred = Preferred::default();
     preferred.kex = Cow::Owned(
@@ -76,6 +81,14 @@ fn ssh_preferred() -> Preferred {
             .filter(|algorithm| {
                 **algorithm != kex::CURVE25519 && **algorithm != kex::CURVE25519_PRE_RFC_8731
             })
+            .copied()
+            .collect(),
+    );
+    preferred.cipher = Cow::Owned(
+        preferred
+            .cipher
+            .iter()
+            .filter(|algorithm| **algorithm != cipher::CHACHA20_POLY1305)
             .copied()
             .collect(),
     );
@@ -90,53 +103,105 @@ fn ssh_preferred() -> Preferred {
     preferred
 }
 
+const CONNECTION_BURST: f64 = 20.0;
+const CONNECTIONS_PER_SECOND: f64 = 2.0;
+const BUCKET_IDLE: Duration = Duration::from_secs(60);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+const RATE_LIMIT_BANNER: &[u8] = b"Exceeded MaxStartups\r\n";
+
+struct ConnectionBucket {
+    tokens: f64,
+    updated_at: Instant,
+}
+
+/// Ограничитель частоты новых SSH-подключений по IP (защита от `DHEat`).
+struct ConnectionRateLimiter {
+    buckets: HashMap<IpAddr, ConnectionBucket>,
+    last_prune: Instant,
+}
+
+impl ConnectionRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            last_prune: now,
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_prune) >= PRUNE_INTERVAL {
+            self.buckets
+                .retain(|_, bucket| now.saturating_duration_since(bucket.updated_at) < BUCKET_IDLE);
+            self.last_prune = now;
+        }
+        let bucket = self.buckets.entry(ip).or_insert(ConnectionBucket {
+            tokens: CONNECTION_BURST,
+            updated_at: now,
+        });
+        let elapsed = now
+            .saturating_duration_since(bucket.updated_at)
+            .as_secs_f64();
+        bucket.tokens = elapsed
+            .mul_add(CONNECTIONS_PER_SECOND, bucket.tokens)
+            .min(CONNECTION_BURST);
+        bucket.updated_at = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub async fn run_ssh_server(config_git: Config) -> anyhow::Result<()> {
     let key = load_or_generate_host_key()?;
     let config = Arc::new(russh::server::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(3600)),
-        auth_rejection_time: std::time::Duration::from_secs(3),
-        auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
+        inactivity_timeout: Some(Duration::from_secs(3600)),
+        auth_rejection_time: Duration::from_secs(3),
+        auth_rejection_time_initial: Some(Duration::from_secs(0)),
         keys: vec![key],
         preferred: ssh_preferred(),
         ..Default::default()
     });
 
-    let mut sh = Server {
-        last_client_addr: None,
-    };
     let socket = TcpListener::bind((config_git.ssh.host.as_str(), config_git.ssh.port)).await?;
     info!("SSH Git server listening on {:?}", socket);
-    sh.run_on_socket(config, &socket).await?;
-    Ok(())
-}
-
-struct Server {
-    last_client_addr: Option<std::net::SocketAddr>,
+    let mut limiter = ConnectionRateLimiter::new(Instant::now());
+    loop {
+        let (mut stream, peer_addr): (tokio::net::TcpStream, SocketAddr) = socket.accept().await?;
+        if !limiter.allow(peer_addr.ip(), Instant::now()) {
+            warn!("SSH connection rate limit exceeded from {}", peer_addr.ip());
+            tokio::spawn(async move {
+                let _ = stream.write_all(RATE_LIMIT_BANNER).await;
+                let _ = stream.shutdown().await;
+            });
+            continue;
+        }
+        let config = config.clone();
+        tokio::spawn(async move {
+            if let Err(e) = stream.set_nodelay(true) {
+                warn!("SSH set_nodelay failed from {peer_addr}: {e:?}");
+            }
+            let handler = Handler {
+                user: None,
+                git_stdin: None,
+            };
+            match server::run_stream(config, stream, handler).await {
+                Ok(session) => {
+                    if let Err(e) = session.await {
+                        error!("SSH session error from {peer_addr}: {e:#?}");
+                    }
+                }
+                Err(e) => error!("SSH session setup error from {peer_addr}: {e:#?}"),
+            }
+        });
+    }
 }
 
 struct Handler {
     user: Option<String>,
     git_stdin: Option<Arc<Mutex<Option<ChildStdin>>>>,
-}
-
-impl server::Server for Server {
-    type Handler = Handler;
-
-    fn new_client(&mut self, addr: Option<std::net::SocketAddr>) -> Self::Handler {
-        self.last_client_addr = addr;
-        Handler {
-            user: None,
-            git_stdin: None,
-        }
-    }
-
-    fn handle_session_error(&mut self, error: <Self::Handler as server::Handler>::Error) {
-        if let Some(addr) = self.last_client_addr {
-            error!("SSH session error from {addr}: {error:#?}");
-        } else {
-            error!("SSH session error (unknown client): {error:#?}");
-        }
-    }
 }
 #[allow(clippy::unused_async_trait_impl)]
 impl server::Handler for Handler {
@@ -572,6 +637,8 @@ mod tests {
         assert!(kex_names.contains(&"sntrup761x25519-sha512@openssh.com"));
         assert!(!kex_names.contains(&"curve25519-sha256"));
         assert!(!kex_names.contains(&"curve25519-sha256@libssh.org"));
+        let cipher_names: Vec<&str> = preferred.cipher.iter().map(AsRef::as_ref).collect();
+        assert_eq!(cipher_names, vec!["aes256-gcm@openssh.com"]);
         let mac_names: Vec<&str> = preferred.mac.iter().map(AsRef::as_ref).collect();
         assert_eq!(
             mac_names,
@@ -580,6 +647,29 @@ mod tests {
                 "hmac-sha2-256-etm@openssh.com",
             ]
         );
+    }
+
+    #[test]
+    fn connection_rate_limiter_bursts_and_refills() {
+        let t0 = Instant::now();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let other: IpAddr = "192.0.2.11".parse().unwrap();
+        let mut limiter = ConnectionRateLimiter::new(t0);
+        for _ in 0..20 {
+            assert!(limiter.allow(ip, t0));
+        }
+        assert!(!limiter.allow(ip, t0));
+        // Другой IP имеет свой независимый bucket.
+        assert!(limiter.allow(other, t0));
+        // 500 мс при 2 соединениях/с дают ровно один токен.
+        assert!(limiter.allow(ip, t0 + Duration::from_millis(500)));
+        assert!(!limiter.allow(ip, t0 + Duration::from_millis(500)));
+        // За длительное время bucket не накапливает больше burst.
+        let later = t0 + Duration::from_secs(300);
+        for _ in 0..20 {
+            assert!(limiter.allow(ip, later));
+        }
+        assert!(!limiter.allow(ip, later));
     }
 
     #[tokio::test]
