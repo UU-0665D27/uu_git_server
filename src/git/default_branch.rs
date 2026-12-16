@@ -96,6 +96,59 @@ pub fn name(path: &Path) -> Option<String> {
     resolve(&repo).map(|branch| branch.name)
 }
 
+/// Короткие имена локальных веток (`refs/heads/*`), отсортированные по алфавиту.
+#[must_use]
+pub fn branch_names(repo: &gix::Repository) -> Vec<String> {
+    let Ok(platform) = repo.references() else {
+        return Vec::new();
+    };
+    let Ok(iter) = platform.prefixed("refs/heads/") else {
+        return Vec::new();
+    };
+    let mut branches = Vec::new();
+    for reference in iter.flatten() {
+        if reference.try_id().is_none() {
+            continue;
+        }
+        let full_name = reference.name().as_bstr().to_str_lossy().into_owned();
+        if let Some(short) = full_name.strip_prefix("refs/heads/") {
+            branches.push(short.to_string());
+        }
+    }
+    branches.sort();
+    branches.dedup();
+    branches
+}
+
+/// Список локальных веток репозитория для страницы настроек.
+#[must_use]
+pub fn local_branches(path: &Path) -> Vec<String> {
+    let Ok(repo) = gix::open(path) else {
+        return Vec::new();
+    };
+    branch_names(&repo)
+}
+
+/// Переставляет `HEAD` на выбранную существующую локальную ветку.
+///
+/// Имя ветки проверяется по реальным `refs/heads/*`, поэтому в `HEAD` нельзя
+/// записать произвольную строку.
+pub fn set(path: &Path, branch: &str) -> Result<(), String> {
+    let repo = gix::open(path).map_err(|e| format!("Не удалось открыть репозиторий: {e}"))?;
+    let full_name = format!("refs/heads/{branch}");
+    let reference = repo
+        .find_reference(full_name.as_str())
+        .map_err(|_| format!("Ветка '{branch}' не найдена"))?;
+    let Some(id) = reference.try_id() else {
+        return Err(format!("Ветка '{branch}' не найдена"));
+    };
+    repo.find_commit(id.detach())
+        .map_err(|_| format!("Ветка '{branch}' не указывает на коммит"))?;
+    let head_path = repo.path().join("HEAD");
+    std::fs::write(&head_path, format!("ref: {full_name}\n"))
+        .map_err(|e| format!("Не удалось обновить HEAD: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +211,43 @@ mod tests {
         let branch = resolve(&repo).expect("branch");
         assert_eq!(branch.name, "master");
         assert_eq!(name(&dir).as_deref(), Some("master"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_updates_head_only_to_existing_branch() {
+        let dir = temp_repo("set");
+        let repo = gix::open(&dir).unwrap();
+        let commit = test_commit(&repo);
+        for branch in ["main", "dev"] {
+            let ref_name = format!("refs/heads/{branch}");
+            repo.reference(
+                ref_name.as_str(),
+                commit,
+                gix::refs::transaction::PreviousValue::MustNotExist,
+                "",
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        set(&dir, "dev").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("HEAD")).unwrap(),
+            "ref: refs/heads/dev\n"
+        );
+        assert_eq!(name(&dir).as_deref(), Some("dev"));
+        assert_eq!(
+            local_branches(&dir),
+            vec!["dev".to_string(), "main".to_string()]
+        );
+
+        assert!(set(&dir, "missing").is_err());
+        assert!(set(&dir, "refs/heads/main").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("HEAD")).unwrap(),
+            "ref: refs/heads/dev\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

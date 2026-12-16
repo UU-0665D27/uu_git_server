@@ -98,6 +98,10 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
             post(update_repo_visibility_form),
         )
         .route(
+            "/repo/{owner}/{repo}/settings/default-branch",
+            post(set_default_branch_form),
+        )
+        .route(
             "/repo/{owner}/{repo}/settings/mirror",
             post(update_mirror_form),
         )
@@ -1364,6 +1368,11 @@ struct VisibilityForm {
 }
 
 #[derive(Deserialize)]
+struct DefaultBranchForm {
+    branch: String,
+}
+
+#[derive(Deserialize)]
 struct MirrorForm {
     url: String,
     #[serde(default)]
@@ -1386,6 +1395,7 @@ struct MirrorBranchForm {
 fn settings_message(saved: Option<&str>) -> Option<String> {
     match saved {
         Some("visibility") => Some("Видимость репозитория обновлена".to_string()),
+        Some("default-branch") => Some("Ветка по умолчанию обновлена".to_string()),
         Some("mirror") => Some("Настройки зеркала сохранены".to_string()),
         Some("mirror-deleted") => Some("Зеркало отключено".to_string()),
         Some("mirror-synced") => Some("Синхронизация завершена".to_string()),
@@ -1465,6 +1475,7 @@ async fn repo_settings(
     let is_private = metadata.visibility == Visibility::Private;
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
     let default_branch = crate::git::default_branch::name(&repo_path);
+    let branches = crate::git::default_branch::local_branches(&repo_path);
     let path = format!("{owner}/{repo}");
     let ssh_user = if is_private {
         username.as_str()
@@ -1508,6 +1519,7 @@ async fn repo_settings(
             repo,
             is_private,
             default_branch,
+            branches,
             collaborators: metadata.collaborators,
             http_url,
             ssh_url,
@@ -1577,6 +1589,27 @@ async fn update_repo_visibility_form(
                 "Не удалось обновить видимость репозитория",
             )
         }
+    }
+}
+
+async fn set_default_branch_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<DefaultBranchForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    if !repo_path.is_dir() {
+        return render_repo_not_found();
+    }
+
+    match crate::git::default_branch::set(&repo_path, form.branch.trim()) {
+        Ok(()) => settings_redirect(&owner, &repo, Some("default-branch"), None),
+        Err(message) => settings_redirect(&owner, &repo, None, Some(&message)),
     }
 }
 

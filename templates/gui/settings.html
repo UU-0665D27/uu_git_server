@@ -66,6 +66,18 @@
             <div class="settings-hint">
               {% if let Some(branch) = default_branch %}{{ branch }}{% else %}—{% endif %}
             </div>
+            {% if branches.is_empty() %}
+              <p class="settings-hint">В репозитории пока нет веток.</p>
+            {% else %}
+              <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/default-branch" class="mirror-branch-add-row" style="margin-top:8px">
+                <select name="branch" aria-label="Ветка по умолчанию">
+                  {% for b in branches %}
+                    <option value="{{ b }}"{% if let Some(current) = default_branch %}{% if current == b %} selected{% endif %}{% endif %}>{{ b }}</option>
+                  {% endfor %}
+                </select>
+                <button type="submit" class="btn">Выбрать</button>
+              </form>
+            {% endif %}
           </div>
         </div>
         <div class="settings-row">

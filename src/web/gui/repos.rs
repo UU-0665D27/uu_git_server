@@ -442,25 +442,7 @@ fn head_info(commit: &gix::Commit<'_>) -> HeadInfo {
 
 /// Список коротких имён локальных веток, отсортированный по алфавиту.
 fn list_branch_names(repo: &gix::Repository) -> Vec<String> {
-    let Ok(platform) = repo.references() else {
-        return Vec::new();
-    };
-    let Ok(iter) = platform.prefixed("refs/heads/") else {
-        return Vec::new();
-    };
-    let mut branches = Vec::new();
-    for reference in iter.flatten() {
-        if reference.try_id().is_none() {
-            continue;
-        }
-        let full_name = reference.name().as_bstr().to_str_lossy().into_owned();
-        if let Some(short) = full_name.strip_prefix("refs/heads/") {
-            branches.push(short.to_string());
-        }
-    }
-    branches.sort();
-    branches.dedup();
-    branches
+    crate::git::default_branch::branch_names(repo)
 }
 
 /// Возвращает идентификатор коммита выбранной локальной ветки.

@@ -136,6 +136,7 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: false,
         default_branch: Some(raw.clone()),
+        branches: vec![raw.clone()],
         collaborators: vec![raw.clone()],
         http_url: raw.clone(),
         ssh_url: raw.clone(),
