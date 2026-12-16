@@ -1214,7 +1214,7 @@ fn commit_entry_view(owner: &str, repo: &str, commit: CommitSummary) -> CommitEn
     } else {
         commit.summary
     };
-    let full_message = (!commit.message.is_empty()).then_some(commit.message);
+    let full_message = commit.message.contains('\n').then_some(commit.message);
     CommitEntryView {
         short_id: commit.short_id,
         summary,
