@@ -113,6 +113,16 @@ impl server::Server for Server {
 impl server::Handler for Handler {
     type Error = anyhow::Error;
 
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        info!("auth_none user={}", user);
+        //SPEC: публичный пользователь может читать публичные репозитории без ключа
+        if user == "public" {
+            self.user = Some(user.to_string());
+            return Ok(Auth::Accept);
+        }
+        Ok(Auth::reject())
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
@@ -517,6 +527,29 @@ pub const SYSCALLS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn allows_anonymous_none_auth_only_for_public_user() {
+        let mut handler = Handler {
+            user: None,
+            git_stdin: None,
+        };
+        let auth = <Handler as server::Handler>::auth_none(&mut handler, "public")
+            .await
+            .unwrap();
+        assert_eq!(auth, Auth::Accept);
+        assert_eq!(handler.user.as_deref(), Some("public"));
+
+        let mut handler = Handler {
+            user: None,
+            git_stdin: None,
+        };
+        let auth = <Handler as server::Handler>::auth_none(&mut handler, "alice")
+            .await
+            .unwrap();
+        assert!(matches!(auth, Auth::Reject { .. }));
+        assert!(handler.user.is_none());
+    }
 
     #[test]
     fn parses_valid_upload_and_receive_pack() {
