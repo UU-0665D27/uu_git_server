@@ -87,6 +87,7 @@ fuzz_target!(|data: &[u8]| {
         is_admin: false,
         repos: Vec::new(),
         languages: Vec::new(),
+        message: None,
         error: Some(raw.clone()),
     }
     .render_or_500();
@@ -118,6 +119,7 @@ fuzz_target!(|data: &[u8]| {
         is_admin: false,
         repos: vec![entry.clone(), entry],
         languages: vec![raw.clone()],
+        message: None,
         error: None,
     }
     .render_or_500();
@@ -139,6 +141,7 @@ fuzz_target!(|data: &[u8]| {
         default_branch: Some(raw.clone()),
         branches: vec![raw.clone()],
         collaborators: vec![raw.clone()],
+        transfer_users: vec![raw.clone()],
         http_url: raw.clone(),
         ssh_url: raw.clone(),
         message: Some(raw.clone()),

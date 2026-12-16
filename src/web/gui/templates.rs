@@ -48,6 +48,7 @@ pub struct DashboardTemplate {
     pub is_admin: bool,
     pub repos: Vec<RepoEntry>,
     pub languages: Vec<String>,
+    pub message: Option<String>,
     pub error: Option<String>,
 }
 
@@ -209,6 +210,8 @@ pub struct SettingsTemplate {
     pub default_branch: Option<String>,
     pub branches: Vec<String>,
     pub collaborators: Vec<String>,
+    /// Пользователи, которым можно перенести репозиторий (кроме текущего владельца).
+    pub transfer_users: Vec<String>,
     pub http_url: String,
     pub ssh_url: String,
     pub message: Option<String>,
@@ -376,6 +379,7 @@ mod tests {
             is_admin: false,
             repos: vec![entry(payload)],
             languages: vec![payload.to_string()],
+            message: Some(payload.to_string()),
             error: Some(payload.to_string()),
         }
         .render_or_500();
@@ -392,6 +396,7 @@ mod tests {
             default_branch: Some(payload.to_string()),
             branches: vec![payload.to_string()],
             collaborators: vec![payload.to_string()],
+            transfer_users: vec![payload.to_string()],
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
             message: Some(payload.to_string()),
@@ -511,6 +516,7 @@ mod tests {
             is_admin: false,
             repos: vec![entry(payload)],
             languages: vec![payload.to_string()],
+            message: None,
             error: None,
         }
         .render_or_500();
@@ -527,6 +533,7 @@ mod tests {
             default_branch: None,
             branches: Vec::new(),
             collaborators: Vec::new(),
+            transfer_users: vec![payload.to_string()],
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
             message: None,

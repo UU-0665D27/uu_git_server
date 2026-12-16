@@ -47,6 +47,9 @@
   </aside>
 
   <section class="repo-area">
+    {% if let Some(msg) = message %}
+      <div class="flash flash-success">{{ msg }}</div>
+    {% endif %}
     {% if let Some(err) = error %}
       <div class="flash flash-error">{{ err }}</div>
     {% endif %}

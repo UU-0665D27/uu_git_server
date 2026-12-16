@@ -39,7 +39,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tower_sessions::{Expiry, Session, SessionManagerLayer, cookie::time::Duration};
-use tracing::warn;
+use tracing::{info, warn};
 
 const SESSION_USER_KEY: &str = "user";
 
@@ -120,6 +120,10 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route(
             "/repo/{owner}/{repo}/settings/mirror/branches/remove",
             post(remove_mirror_branch_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/transfer",
+            post(transfer_repo_form),
         )
         .route(
             "/repo/{owner}/{repo}/settings/delete",
@@ -328,14 +332,25 @@ async fn logout(session: Session) -> Redirect {
     Redirect::to("/login")
 }
 
-async fn dashboard(State(config): State<Config>, user: Option<AuthUser>) -> Response {
+#[derive(Deserialize, Default)]
+struct DashboardQuery {
+    msg: Option<String>,
+}
+
+async fn dashboard(
+    State(config): State<Config>,
+    user: Option<AuthUser>,
+    Query(query): Query<DashboardQuery>,
+) -> Response {
     let username = user.map(|AuthUser(u)| u);
-    render_dashboard(&config, username, None).await
+    let message = query.msg.filter(|message| !message.is_empty());
+    render_dashboard(&config, username, message, None).await
 }
 
 async fn render_dashboard(
     config: &Config,
     username: Option<String>,
+    message: Option<String>,
     error: Option<String>,
 ) -> Response {
     let all = scan_repos(&config.general.repos_base);
@@ -424,6 +439,7 @@ async fn render_dashboard(
             is_admin: admin,
             repos,
             languages: languages.into_iter().collect(),
+            message,
             error,
         }
         .render_or_500(),
@@ -501,7 +517,7 @@ async fn create_repo(
 ) -> Response {
     let name = form.name.trim();
     if let Err(message) = validate_repo_name(name) {
-        return render_dashboard(&config, Some(username), Some(message.to_string())).await;
+        return render_dashboard(&config, Some(username), None, Some(message.to_string())).await;
     }
 
     let path = config.general.repos_base.join(&username).join(name);
@@ -510,6 +526,7 @@ async fn create_repo(
         return render_dashboard(
             &config,
             Some(username),
+            None,
             Some(format!("Не удалось создать репозиторий: {e}")),
         )
         .await;
@@ -1576,6 +1593,17 @@ async fn repo_settings(
         "ssh://{ssh_user}@{}:{}/{path}",
         config.ssh.host, config.ssh.port
     );
+    let transfer_users: Vec<String> = match User::list_all(&crate::db::get()).await {
+        Ok(users) => users
+            .into_iter()
+            .map(|user| user.username)
+            .filter(|name| name != &owner && is_valid_username(name) && name != "public")
+            .collect(),
+        Err(e) => {
+            warn!("Failed to list users for repository transfer: {e}");
+            Vec::new()
+        }
+    };
 
     Html(
         SettingsTemplate {
@@ -1588,6 +1616,7 @@ async fn repo_settings(
             default_branch,
             branches,
             collaborators: metadata.collaborators,
+            transfer_users,
             http_url,
             ssh_url,
             message,
@@ -1903,6 +1932,177 @@ async fn remove_mirror_branch_form(
             )
         }
     }
+}
+
+// -------------------- Перенос репозитория --------------------
+
+#[derive(Deserialize)]
+struct TransferRepoForm {
+    new_owner: String,
+}
+
+fn dashboard_redirect_with_message(message: &str) -> Response {
+    let url = format!("/?msg={}", utf8_percent_encode(message, NON_ALPHANUMERIC));
+    Redirect::to(&url).into_response()
+}
+
+async fn validate_transfer_target(owner: &str, repo: &str, new_owner: &str) -> Option<Response> {
+    if !is_valid_username(new_owner) || new_owner == "public" {
+        return Some(settings_redirect(
+            owner,
+            repo,
+            None,
+            Some("Недопустимое имя нового владельца"),
+        ));
+    }
+    if new_owner == owner {
+        return Some(settings_redirect(
+            owner,
+            repo,
+            None,
+            Some("Репозиторий уже принадлежит этому пользователю"),
+        ));
+    }
+    match User::load(&crate::db::get(), new_owner).await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(settings_redirect(
+            owner,
+            repo,
+            None,
+            Some("Пользователь не найден"),
+        )),
+        Err(e) => {
+            warn!("Failed to load transfer target user '{new_owner}': {e}");
+            Some(settings_redirect(
+                owner,
+                repo,
+                None,
+                Some("Не удалось проверить пользователя"),
+            ))
+        }
+    }
+}
+
+async fn ensure_transfer_destination_free(
+    config: &Config,
+    metadata_mgr: &RepositoryMetadataManager,
+    owner: &str,
+    repo: &str,
+    new_owner: &str,
+) -> Option<Response> {
+    if repo_exists(config, new_owner, repo) {
+        return Some(settings_redirect(
+            owner,
+            repo,
+            None,
+            Some("У нового владельца уже есть репозиторий с таким именем"),
+        ));
+    }
+    match metadata_mgr.has_metadata(new_owner, repo).await {
+        Ok(false) => None,
+        Ok(true) => Some(settings_redirect(
+            owner,
+            repo,
+            None,
+            Some("У нового владельца уже есть репозиторий с таким именем"),
+        )),
+        Err(e) => {
+            warn!("Failed to check metadata for {new_owner}/{repo}: {e}");
+            Some(settings_redirect(
+                owner,
+                repo,
+                None,
+                Some("Не удалось проверить метаданные нового владельца"),
+            ))
+        }
+    }
+}
+
+fn rollback_repository_move(moved_path: &std::path::Path, old_path: &std::path::Path) {
+    let rollback_result = old_path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::rename(moved_path, old_path));
+    if let Err(error) = rollback_result {
+        warn!(
+            path = %moved_path.display(),
+            "Failed to roll back moved repository directory: {error}"
+        );
+        return;
+    }
+    if let Some(new_parent) = moved_path.parent()
+        && let Err(error) = std::fs::remove_dir(new_parent)
+        && error.kind() != std::io::ErrorKind::NotFound
+        && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        warn!(
+            path = %new_parent.display(),
+            "Failed to remove empty owner directory after rollback: {error}"
+        );
+    }
+}
+
+async fn transfer_repo_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<TransferRepoForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+    let new_owner = form.new_owner.trim();
+    if let Some(response) = validate_transfer_target(&owner, &repo, new_owner).await {
+        return response;
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    // Зеркало могло бы синхронизироваться по старому пути прямо во время переноса.
+    let _guard = mirror::MIRROR_LOCK.lock().await;
+    if let Some(response) =
+        ensure_transfer_destination_free(&config, &metadata_mgr, &owner, &repo, new_owner).await
+    {
+        return response;
+    }
+
+    let moved_path = match crate::git::transfer::move_repository(
+        &config.general.repos_base,
+        &owner,
+        &repo,
+        new_owner,
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            warn!("Failed to move repository {owner}/{repo} to {new_owner}: {e}");
+            return settings_redirect(
+                &owner,
+                &repo,
+                None,
+                Some(&format!("Не удалось перенести репозиторий: {e}")),
+            );
+        }
+    };
+
+    if let Err(e) = metadata_mgr
+        .transfer_repository(&owner, &repo, new_owner)
+        .await
+    {
+        warn!(
+            "Failed to transfer metadata for {owner}/{repo} to {new_owner}: {e}; rolling back directory move"
+        );
+        let old_path = config.general.repos_base.join(&owner).join(&repo);
+        rollback_repository_move(&moved_path, &old_path);
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Не удалось перенести метаданные репозитория"),
+        );
+    }
+
+    let message = format!("Репозиторий {owner}/{repo} перенесён пользователю {new_owner}");
+    info!("{message}");
+    dashboard_redirect_with_message(&message)
 }
 
 // -------------------- Удаление репозитория --------------------

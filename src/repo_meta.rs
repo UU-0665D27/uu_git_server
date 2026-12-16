@@ -113,6 +113,39 @@ fn repository_from_document(document: &mongodb::bson::Document) -> Option<(Strin
     Some((owner.to_string(), repo.to_string()))
 }
 
+/// Строит документ метаданных для нового владельца по старому документу.
+fn transferred_metadata_document(
+    old: Option<mongodb::bson::Document>,
+    old_owner: &str,
+    repo: &str,
+    new_owner: &str,
+) -> mongodb::bson::Document {
+    let mut document = old.unwrap_or_else(|| {
+        doc! {
+            "repo": repo,
+            "visibility": Visibility::Public.as_str(),
+            "collaborators": []
+        }
+    });
+    document.insert("_id", format!("{new_owner}/{repo}"));
+    document.insert("owner", new_owner);
+    document.insert("repo", repo);
+    if !document.contains_key("visibility") {
+        document.insert("visibility", Visibility::Public.as_str());
+    }
+    let collaborators: Vec<mongodb::bson::Bson> =
+        document.get_array("collaborators").map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .filter(|name| *name != old_owner && *name != new_owner)
+                .map(|name| mongodb::bson::Bson::String(name.to_string()))
+                .collect()
+        });
+    document.insert("collaborators", collaborators);
+    document
+}
+
 /// Менеджер метаданных репозиториев (хранилище в MongoDB).
 pub struct RepositoryMetadataManager {
     db: Database,
@@ -245,6 +278,40 @@ impl RepositoryMetadataManager {
         collection
             .delete_one(doc! { "_id": Self::document_id(owner, repo) })
             .await?;
+        Ok(())
+    }
+
+    /// Есть ли у репозитория документ метаданных (даже если это старый
+    /// «осиротевший» документ без каталога).
+    pub async fn has_metadata(&self, owner: &str, repo: &str) -> anyhow::Result<bool> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        Ok(collection
+            .find_one(doc! { "_id": Self::document_id(owner, repo) })
+            .await?
+            .is_some())
+    }
+
+    /// Переносит метаданные репозитория на нового владельца.
+    ///
+    /// Сохраняет видимость, зеркало и прочие поля документа; из
+    /// коллабораторов убираются прежний и новый владельцы.
+    pub async fn transfer_repository(
+        &self,
+        owner: &str,
+        repo: &str,
+        new_owner: &str,
+    ) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        let old_id = Self::document_id(owner, repo);
+        let new_id = Self::document_id(new_owner, repo);
+        let old_document = collection.find_one(doc! { "_id": &old_id }).await?;
+        let new_document = transferred_metadata_document(old_document, owner, repo, new_owner);
+        collection.insert_one(&new_document).await?;
+        if let Err(error) = collection.delete_one(doc! { "_id": &old_id }).await {
+            // Не оставляем дубликат метаданных, если удалить старый документ не вышло.
+            let _ = collection.delete_one(doc! { "_id": &new_id }).await;
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -542,5 +609,45 @@ mod tests {
             RepositoryMetadataManager::document_id("alice", "repo"),
             "alice/repo"
         );
+    }
+
+    #[test]
+    fn transfer_document_preserves_settings_and_normalizes_collaborators() {
+        let old = doc! {
+            "_id": "alice/repo",
+            "owner": "alice",
+            "repo": "repo",
+            "visibility": "private",
+            "collaborators": ["alice", "bob", "carol"],
+            "mirror": { "url": "https://example.com/repo", "enabled": true }
+        };
+        let document = transferred_metadata_document(Some(old), "alice", "repo", "bob");
+        assert_eq!(document.get_str("_id").unwrap(), "bob/repo");
+        assert_eq!(document.get_str("owner").unwrap(), "bob");
+        assert_eq!(document.get_str("repo").unwrap(), "repo");
+        assert_eq!(document.get_str("visibility").unwrap(), "private");
+        assert_eq!(
+            document
+                .get_array("collaborators")
+                .unwrap()
+                .iter()
+                .filter_map(|value| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["carol"]
+        );
+        assert_eq!(
+            document
+                .get_document("mirror")
+                .unwrap()
+                .get_str("url")
+                .unwrap(),
+            "https://example.com/repo"
+        );
+
+        let fresh = transferred_metadata_document(None, "alice", "new-repo", "bob");
+        assert_eq!(fresh.get_str("_id").unwrap(), "bob/new-repo");
+        assert_eq!(fresh.get_str("owner").unwrap(), "bob");
+        assert_eq!(fresh.get_str("visibility").unwrap(), "public");
+        assert_eq!(fresh.get_array("collaborators").unwrap().as_slice(), []);
     }
 }

@@ -44,6 +44,7 @@
       <div class="settings-nav-group">Синхронизация</div>
       <a class="settings-nav-item" href="#mirror">Зеркало</a>
       <div class="settings-nav-group">Репозиторий</div>
+      <a class="settings-nav-item" href="#transfer">Перенос владельцу</a>
       <a class="settings-nav-item" href="#rename">Переименование <span class="todo-tag">TODO</span></a>
       <a class="settings-nav-item" href="#danger">Удаление</a>
     </aside>
@@ -278,6 +279,32 @@
             <button type="submit" class="btn btn-primary">Сохранить зеркало</button>
           </div>
         </form>
+      </section>
+
+      <section id="transfer" class="settings-section">
+        <h2>Перенос репозитория</h2>
+        <p class="settings-hint">
+          Репозиторий и его метаданные будут перенесены другому пользователю.
+          Старый адрес перестанет работать; настройки видимости, зеркала и
+          коллабораторы сохранятся (прежний владелец убирается из коллабораторов).
+        </p>
+        {% if transfer_users.is_empty() %}
+          <p class="settings-hint">Нет других пользователей для переноса.</p>
+        {% else %}
+          <form class="settings-form" method="post" action="/repo/{{ owner }}/{{ repo }}/settings/transfer" onsubmit="return confirm('Перенести репозиторий {{ owner }}/{{ repo }}?')">
+            <div class="settings-field">
+              <label for="transfer-owner">Новый владелец</label>
+              <div class="mirror-branch-add-row">
+                <select id="transfer-owner" name="new_owner" required>
+                  {% for u in transfer_users %}
+                    <option value="{{ u }}">{{ u }}</option>
+                  {% endfor %}
+                </select>
+                <button type="submit" class="btn btn-danger">Перенести</button>
+              </div>
+            </div>
+          </form>
+        {% endif %}
       </section>
 
       {# TODO: переименование репозитория (перемещение bare-каталога и обновление метаданных). #}

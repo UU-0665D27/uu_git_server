@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 /// Глобальная блокировка, чтобы ручная и фоновая синхронизация не пересекались.
-static MIRROR_LOCK: Mutex<()> = Mutex::const_new(());
+pub(crate) static MIRROR_LOCK: Mutex<()> = Mutex::const_new(());
 
 fn now_ts() -> i64 {
     SystemTime::now()
