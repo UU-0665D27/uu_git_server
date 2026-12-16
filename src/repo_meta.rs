@@ -53,6 +53,10 @@ pub struct MirrorConfig {
     /// Короткие имена отдельных веток upstream, если `sync_all_branches = false`.
     #[serde(default)]
     pub branches: Vec<String>,
+    /// Ветка по умолчанию, выбранная вручную в настройках репозитория.
+    /// Если она всё ещё синхронизируется, sync не переставляет `HEAD` на upstream.
+    #[serde(default)]
+    pub head_branch: Option<String>,
     /// Собственный интервал в минутах; `None` — глобальный из config.toml.
     #[serde(default)]
     pub interval_minutes: Option<u64>,

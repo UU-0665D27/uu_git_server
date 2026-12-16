@@ -4413,10 +4413,34 @@ async fn set_default_branch_form(
         return render_repo_not_found();
     }
 
-    match crate::git::default_branch::set(&repo_path, form.branch.trim()) {
-        Ok(()) => settings_redirect(&owner, &repo, Some("default-branch"), None),
-        Err(message) => settings_redirect(&owner, &repo, None, Some(&message)),
+    let branch = form.branch.trim();
+    if let Err(message) = crate::git::default_branch::set(&repo_path, branch) {
+        return settings_redirect(&owner, &repo, None, Some(&message));
     }
+
+    // Для зеркала запоминаем выбор, чтобы следующая синхронизация не вернула HEAD upstream.
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr.get_metadata(&owner, &repo).await {
+        Ok(mut metadata) => {
+            if let Some(mirror) = metadata.mirror.as_mut() {
+                mirror.head_branch = Some(branch.to_string());
+                if let Err(e) = metadata_mgr.set_mirror(&owner, &repo, mirror).await {
+                    warn!("Failed to save mirror default branch for {owner}/{repo}: {e}");
+                    return settings_redirect(
+                        &owner,
+                        &repo,
+                        None,
+                        Some("Не удалось сохранить ветку по умолчанию для зеркала"),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            warn!("Failed to load metadata for {owner}/{repo}: {e}");
+            return settings_redirect(&owner, &repo, None, Some("Не удалось загрузить метаданные"));
+        }
+    }
+    settings_redirect(&owner, &repo, Some("default-branch"), None)
 }
 
 // -------------------- Зеркало репозитория --------------------
@@ -4495,6 +4519,9 @@ async fn update_mirror_form(
         branches: existing
             .as_ref()
             .map_or_else(Vec::new, |mirror| mirror.branches.clone()),
+        head_branch: existing
+            .as_ref()
+            .and_then(|mirror| mirror.head_branch.clone()),
         interval_minutes,
         last_sync_at: existing.as_ref().and_then(|mirror| mirror.last_sync_at),
         last_result: existing
@@ -4628,6 +4655,9 @@ async fn remove_mirror_branch_form(
         );
     };
     mirror.branches.retain(|existing| existing != branch);
+    if mirror.head_branch.as_deref() == Some(branch) {
+        mirror.head_branch = None;
+    }
     match metadata_mgr.set_mirror(&owner, &repo, &mirror).await {
         Ok(()) => settings_redirect(&owner, &repo, Some("branch-removed"), None),
         Err(e) => {
@@ -5759,6 +5789,7 @@ fn build_mirror_config(
         enabled,
         sync_all_branches,
         branches: Vec::new(),
+        head_branch: None,
         interval_minutes,
         last_sync_at: None,
         last_result: None,

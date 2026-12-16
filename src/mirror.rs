@@ -381,6 +381,7 @@ fn fetch_blocking(repo_path: &Path, mirror: &MirrorConfig) -> anyhow::Result<Str
         &repo,
         &outcome.ref_map.remote_refs,
         &selection.keep_branches,
+        mirror.head_branch.as_deref(),
     )?;
 
     let changed = matches!(outcome.status, gix::remote::fetch::Status::Change { .. });
@@ -488,16 +489,20 @@ fn upstream_head_target(remote_refs: &[gix::protocol::handshake::Ref]) -> Option
     })
 }
 
-/// Переставляет `HEAD` на ветку по умолчанию upstream, если она синхронизируется;
-/// иначе — на master/main/первую доступную ветку.
+/// Переставляет `HEAD`: на явно выбранную ветку, если она синхронизируется;
+/// иначе на ветку по умолчанию upstream; иначе на master/main/первую доступную.
 fn update_head(
     repo: &gix::Repository,
     remote_refs: &[gix::protocol::handshake::Ref],
     keep_branches: &BTreeSet<Vec<u8>>,
+    preferred_branch: Option<&str>,
 ) -> anyhow::Result<()> {
+    let preferred_target = preferred_branch
+        .map(|branch| format!("refs/heads/{branch}").into_bytes())
+        .filter(|target| keep_branches.contains(target));
     let upstream_target = upstream_head_target(remote_refs)
         .filter(|target| target.starts_with(b"refs/heads/") && keep_branches.contains(target));
-    let target = upstream_target.or_else(|| {
+    let target = preferred_target.or(upstream_target).or_else(|| {
         [b"refs/heads/master".as_slice(), b"refs/heads/main"]
             .into_iter()
             .find_map(|preferred| {
@@ -538,6 +543,7 @@ mod tests {
             enabled: true,
             sync_all_branches: true,
             branches: Vec::new(),
+            head_branch: None,
             interval_minutes: None,
             last_sync_at: Some(1_000),
             last_result: None,
@@ -561,6 +567,7 @@ mod tests {
             enabled: true,
             sync_all_branches: sync_all,
             branches: branches.iter().map(ToString::to_string).collect(),
+            head_branch: None,
             interval_minutes: None,
             last_sync_at: None,
             last_result: None,
@@ -684,7 +691,7 @@ mod tests {
 
         let mut keep = BTreeSet::new();
         keep.insert(b"refs/heads/dev".to_vec());
-        update_head(&repo, &refs, &keep).unwrap();
+        update_head(&repo, &refs, &keep, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
             "ref: refs/heads/dev\n"
@@ -693,10 +700,39 @@ mod tests {
         let mut keep = BTreeSet::new();
         keep.insert(b"refs/heads/main".to_vec());
         keep.insert(b"refs/heads/dev".to_vec());
-        update_head(&repo, &refs, &keep).unwrap();
+        update_head(&repo, &refs, &keep, None).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
             "ref: refs/heads/main\n"
+        );
+    }
+
+    #[test]
+    fn update_head_keeps_manual_branch_when_still_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let refs = vec![
+            remote_head("refs/heads/master"),
+            remote_direct("refs/heads/master"),
+            remote_direct("refs/heads/openssl"),
+        ];
+
+        let mut keep = BTreeSet::new();
+        keep.insert(b"refs/heads/master".to_vec());
+        keep.insert(b"refs/heads/openssl".to_vec());
+        update_head(&repo, &refs, &keep, Some("openssl")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
+            "ref: refs/heads/openssl\n"
+        );
+
+        // Если выбранная ветка больше не синхронизируется — возвращаемся к upstream.
+        let mut keep = BTreeSet::new();
+        keep.insert(b"refs/heads/master".to_vec());
+        update_head(&repo, &refs, &keep, Some("openssl")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
+            "ref: refs/heads/master\n"
         );
     }
 
