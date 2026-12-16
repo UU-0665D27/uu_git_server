@@ -75,6 +75,10 @@ const fn default_sync_all_branches() -> bool {
     true
 }
 
+const fn default_issues_enabled() -> bool {
+    true
+}
+
 /// Метаданные репозитория
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryMetadata {
@@ -83,6 +87,9 @@ pub struct RepositoryMetadata {
     pub collaborators: Vec<String>,
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
+    /// Включён ли раздел Issues. Для зеркал по умолчанию выключен.
+    #[serde(default = "default_issues_enabled")]
+    pub issues_enabled: bool,
 }
 
 impl Default for RepositoryMetadata {
@@ -91,6 +98,7 @@ impl Default for RepositoryMetadata {
             visibility: Visibility::Public,
             collaborators: Vec::new(),
             mirror: None,
+            issues_enabled: true,
         }
     }
 }
@@ -111,6 +119,14 @@ fn repository_from_document(document: &mongodb::bson::Document) -> Option<(Strin
     let id = document.get_str("_id").ok()?;
     let (owner, repo) = id.split_once('/')?;
     Some((owner.to_string(), repo.to_string()))
+}
+
+/// Определяет, включены ли Issues, с учётом старых документов без поля.
+fn issues_enabled_from_document(document: &mongodb::bson::Document, mirror_present: bool) -> bool {
+    document
+        .get_bool("issues_enabled")
+        .ok()
+        .unwrap_or(!mirror_present)
 }
 
 /// Строит документ метаданных для нового владельца по старому документу.
@@ -219,11 +235,14 @@ impl RepositoryMetadataManager {
                     }
                 },
             );
+        // Старые документы зеркал не содержат поля: для них Issues выключены.
+        let issues_enabled = issues_enabled_from_document(&document, mirror.is_some());
 
         Ok(RepositoryMetadata {
             visibility,
             collaborators,
             mirror,
+            issues_enabled,
         })
     }
 
@@ -263,6 +282,32 @@ impl RepositoryMetadataManager {
                 doc! { "_id": Self::document_id(owner, repo) },
                 doc! {
                     "$set": { "mirror": mirror_document },
+                    "$setOnInsert": {
+                        "owner": owner,
+                        "repo": repo,
+                        "visibility": Visibility::Public.as_str(),
+                        "collaborators": []
+                    }
+                },
+            )
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    /// Включить или выключить раздел Issues для репозитория.
+    pub async fn set_issues_enabled(
+        &self,
+        owner: &str,
+        repo: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! {
+                    "$set": { "issues_enabled": enabled },
                     "$setOnInsert": {
                         "owner": owner,
                         "repo": repo,
@@ -554,6 +599,7 @@ mod tests {
             visibility,
             collaborators: collaborators.iter().map(ToString::to_string).collect(),
             mirror: None,
+            issues_enabled: true,
         }
     }
 
@@ -683,5 +729,26 @@ mod tests {
         assert_eq!(fresh.get_str("owner").unwrap(), "bob");
         assert_eq!(fresh.get_str("visibility").unwrap(), "public");
         assert_eq!(fresh.get_array("collaborators").unwrap().as_slice(), []);
+    }
+
+    #[test]
+    fn issues_enabled_defaults_true_for_regular_and_false_for_mirrors() {
+        let default = RepositoryMetadata::default();
+        assert!(default.issues_enabled);
+        let from_toml: RepositoryMetadata =
+            toml::from_str("visibility = \"public\"\ncollaborators = []\n").unwrap();
+        assert!(from_toml.issues_enabled);
+        let from_toml_disabled: RepositoryMetadata =
+            toml::from_str("visibility = \"public\"\ncollaborators = []\nissues_enabled = false\n")
+                .unwrap();
+        assert!(!from_toml_disabled.issues_enabled);
+
+        let legacy = doc! { "_id": "alice/repo" };
+        assert!(issues_enabled_from_document(&legacy, false));
+        assert!(!issues_enabled_from_document(&legacy, true));
+        let explicit = doc! { "issues_enabled": true };
+        assert!(issues_enabled_from_document(&explicit, true));
+        let disabled = doc! { "issues_enabled": false };
+        assert!(!issues_enabled_from_document(&disabled, false));
     }
 }

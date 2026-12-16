@@ -10,7 +10,8 @@ use uu_git_server::web::gui::templates::{
     ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
     IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate, IssueTabView,
     IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate,
-    MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+    MirrorView, RegisterTemplate, RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate,
+    SettingsTemplate,
     UpstreamBranchView, UserSettingsTemplate,
 };
 
@@ -168,6 +169,13 @@ fuzz_target!(|data: &[u8]| {
         branches_loaded: true,
         branches_error: Some(raw.clone()),
         global_mirror_interval: 60,
+        actions: vec![RepoActionView {
+            id: raw.clone(),
+            title: raw.clone(),
+            description: raw.clone(),
+            enabled: true,
+            action_url: raw.clone(),
+        }],
     }
     .render_or_500();
     assert_escaped(&settings, &raw, &escaped, "settings page");
@@ -181,6 +189,7 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: false,
         is_owner: true,
+        issues_enabled: true,
         branch: Some(raw.clone()),
         branches: vec![
             BranchOptionView {
@@ -228,6 +237,7 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: true,
         is_owner: false,
+        issues_enabled: true,
         branch: Some(raw.clone()),
         branches: vec![
             BranchOptionView {
@@ -271,6 +281,7 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: true,
         is_owner: true,
+        issues_enabled: true,
         branch: Some(raw.clone()),
         branches: vec![BranchOptionView {
             name: raw.clone(),
@@ -340,6 +351,7 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: true,
         is_owner: false,
+        issues_enabled: true,
         commit_id: raw.clone(),
         commit_short_id: raw.clone(),
         summary: raw.clone(),
@@ -378,6 +390,7 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: true,
         is_owner: true,
+        issues_enabled: true,
         base: commit_ref(),
         head: commit_ref(),
         history_url: raw.clone(),

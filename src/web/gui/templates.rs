@@ -88,6 +88,7 @@ pub struct RepoViewTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
+    pub issues_enabled: bool,
     pub branch: Option<String>,
     pub branches: Vec<BranchOptionView>,
     pub head_short_id: Option<String>,
@@ -117,6 +118,7 @@ pub struct BlobTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
+    pub issues_enabled: bool,
     pub branch: Option<String>,
     pub branches: Vec<BranchOptionView>,
     pub head_short_id: Option<String>,
@@ -173,6 +175,7 @@ pub struct CommitsTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
+    pub issues_enabled: bool,
     pub branch: Option<String>,
     pub branches: Vec<BranchOptionView>,
     pub files_url: String,
@@ -250,6 +253,7 @@ pub struct CommitDiffTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
+    pub issues_enabled: bool,
     pub commit_id: String,
     pub commit_short_id: String,
     pub summary: String,
@@ -276,6 +280,7 @@ pub struct CompareTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
+    pub issues_enabled: bool,
     pub base: CommitRefView,
     pub head: CommitRefView,
     pub history_url: String,
@@ -461,6 +466,16 @@ pub struct MirrorView {
     pub last_error: Option<String>,
 }
 
+/// Переключаемая возможность репозитория в списке действий настроек.
+#[derive(Clone)]
+pub struct RepoActionView {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub enabled: bool,
+    pub action_url: String,
+}
+
 #[derive(Template)]
 #[template(path = "gui/settings.html")]
 pub struct SettingsTemplate {
@@ -484,6 +499,7 @@ pub struct SettingsTemplate {
     pub branches_loaded: bool,
     pub branches_error: Option<String>,
     pub global_mirror_interval: u64,
+    pub actions: Vec<RepoActionView>,
 }
 
 /// Пользователь в админ-панели.
@@ -690,6 +706,13 @@ mod tests {
             branches_loaded: false,
             branches_error: None,
             global_mirror_interval: 60,
+            actions: vec![RepoActionView {
+                id: payload.to_string(),
+                title: payload.to_string(),
+                description: payload.to_string(),
+                enabled: true,
+                action_url: payload.to_string(),
+            }],
         }
         .render_or_500();
         assert!(settings.contains(escaped));
@@ -709,6 +732,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
+            issues_enabled: true,
             branch: Some(payload.to_string()),
             branches: vec![
                 BranchOptionView {
@@ -756,6 +780,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: true,
             is_owner: false,
+            issues_enabled: true,
             branch: Some(payload.to_string()),
             branches: vec![
                 BranchOptionView {
@@ -842,6 +867,13 @@ mod tests {
             branches_loaded: true,
             branches_error: Some(payload.to_string()),
             global_mirror_interval: 60,
+            actions: vec![RepoActionView {
+                id: payload.to_string(),
+                title: payload.to_string(),
+                description: payload.to_string(),
+                enabled: true,
+                action_url: payload.to_string(),
+            }],
         }
         .render_or_500();
         assert!(settings.contains(escaped));
@@ -861,6 +893,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
+            issues_enabled: true,
             branch: None,
             branches: Vec::new(),
             head_short_id: None,
@@ -897,6 +930,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
+            issues_enabled: true,
             branch: None,
             branches: Vec::new(),
             head_short_id: None,
@@ -934,6 +968,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: true,
             is_owner: true,
+            issues_enabled: true,
             branch: Some(payload.to_string()),
             branches: vec![BranchOptionView {
                 name: payload.to_string(),
@@ -1017,6 +1052,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: true,
             is_owner: true,
+            issues_enabled: true,
             commit_id: payload.to_string(),
             commit_short_id: payload.to_string(),
             summary: payload.to_string(),
@@ -1065,6 +1101,7 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
+            issues_enabled: true,
             base: commit_ref(),
             head: commit_ref(),
             history_url: payload.to_string(),

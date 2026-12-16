@@ -38,6 +38,8 @@
   <div class="settings-layout">
     <aside class="settings-nav">
       <a class="settings-nav-item active" href="#general">General</a>
+      <div class="settings-nav-group">Действия</div>
+      <a class="settings-nav-item" href="#actions">Возможности</a>
       <div class="settings-nav-group">Доступ</div>
       <a class="settings-nav-item" href="#visibility">Видимость</a>
       <a class="settings-nav-item" href="#collaborators">Коллабораторы <span class="todo-tag">TODO</span></a>
@@ -96,6 +98,31 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <section id="actions" class="settings-box">
+        <h2>Действия с репозиторием</h2>
+        <p class="settings-hint">
+          Включайте и отключайте возможности репозитория. Для зеркал Issues
+          по умолчанию отключены: сам репозиторий только хранится, а его
+          разработчики могут не знать про этот сервер.
+        </p>
+        {% for action in actions %}
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">{{ action.title }}</div>
+              <div class="settings-hint">{{ action.description }}</div>
+            </div>
+            <div class="settings-actions" style="margin:0">
+              <span class="badge">{% if action.enabled %}включено{% else %}отключено{% endif %}</span>
+              <form method="post" action="{{ action.action_url }}" style="margin:0">
+                <input type="hidden" name="action" value="{{ action.id }}">
+                <input type="hidden" name="enabled" value="{% if action.enabled %}false{% else %}true{% endif %}">
+                <button type="submit" class="btn btn-sm">{% if action.enabled %}Отключить{% else %}Включить{% endif %}</button>
+              </form>
+            </div>
+          </div>
+        {% endfor %}
       </section>
 
       <section id="visibility" class="settings-box">

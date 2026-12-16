@@ -28,8 +28,9 @@ use crate::{
             DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
             IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate,
             IssueTabView, IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate, MirrorView,
-            RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
-            UpstreamBranchView, UserSettingsTemplate, format_time_label, format_updated_label,
+            RegisterTemplate, RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate,
+            SettingsTemplate, UpstreamBranchView, UserSettingsTemplate, format_time_label,
+            format_updated_label,
         },
     },
 };
@@ -91,6 +92,10 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/repo/{owner}/{repo}/tree/{*path}", get(repo_tree))
         .route("/repo/{owner}/{repo}/blob/{*path}", get(repo_blob))
         .route("/repo/{owner}/{repo}/settings", get(repo_settings))
+        .route(
+            "/repo/{owner}/{repo}/settings/actions",
+            post(update_repo_action_form),
+        )
         .route(
             "/repo/{owner}/{repo}/settings/visibility",
             post(update_repo_visibility_form),
@@ -962,10 +967,12 @@ fn commit_navigation(
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RepoPageChrome {
     is_owner: bool,
     admin: bool,
     is_private: bool,
+    issues_enabled: bool,
     ssh_user: String,
     default_branch: Option<String>,
 }
@@ -991,6 +998,7 @@ async fn load_page_chrome(
         is_owner,
         admin,
         is_private,
+        issues_enabled: metadata.issues_enabled,
         ssh_user: ssh_user.to_string(),
         default_branch: crate::git::default_branch::name(repo_path),
     }
@@ -1160,6 +1168,7 @@ async fn render_repo_view(
         is_private,
         ssh_user,
         default_branch,
+        ..
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
     let current_branch = view.branch.clone();
     let CommitNavigation {
@@ -1169,10 +1178,8 @@ async fn render_repo_view(
         head_short_id,
         head_summary,
     } = commit_navigation(owner, repo, view.head.as_ref(), rev);
-    let commit_diff_url = commit_diff_url_for(owner, repo, at_commit, link_rev.as_deref());
     let link_rev = link_rev.as_deref();
     let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
-    let empty = view.head.is_none();
     let breadcrumbs = build_breadcrumbs(owner, repo, link_rev, link_branch, &components);
     let parent_url = components
         .split_last()
@@ -1205,18 +1212,19 @@ async fn render_repo_view(
             repo: repo.to_string(),
             is_private,
             is_owner,
+            issues_enabled: metadata.issues_enabled,
             branch: current_branch,
             branches,
             head_short_id,
             head_summary,
             head_commit_url,
             history_url,
-            commit_diff_url,
+            commit_diff_url: commit_diff_url_for(owner, repo, at_commit, link_rev),
             at_commit,
             breadcrumbs,
             parent_url,
             entries,
-            empty,
+            empty: view.head.is_none(),
             http_url,
             ssh_url,
         }
@@ -1277,6 +1285,7 @@ async fn render_repo_blob(
         is_owner,
         admin,
         is_private,
+        issues_enabled,
         ssh_user,
         default_branch,
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
@@ -1312,6 +1321,7 @@ async fn render_repo_blob(
             repo: repo.to_string(),
             is_private,
             is_owner,
+            issues_enabled,
             branch: current_branch,
             branches,
             head_short_id,
@@ -1705,6 +1715,7 @@ async fn render_repo_commits(
         is_owner,
         admin,
         is_private,
+        issues_enabled,
         ssh_user,
         default_branch,
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
@@ -1749,6 +1760,7 @@ async fn render_repo_commits(
             repo: repo.to_string(),
             is_private,
             is_owner,
+            issues_enabled,
             branch: current_branch,
             branches,
             files_url,
@@ -1816,6 +1828,7 @@ async fn render_commit_diff(
         is_owner,
         admin,
         is_private,
+        issues_enabled,
         ..
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
     let keyring = load_keyring(diff.commit.signature.is_some()).await;
@@ -1847,6 +1860,7 @@ async fn render_commit_diff(
             repo: repo.to_string(),
             is_private,
             is_owner,
+            issues_enabled,
             commit_id,
             commit_short_id,
             summary,
@@ -1910,6 +1924,7 @@ async fn render_repo_compare(
         is_owner,
         admin,
         is_private,
+        issues_enabled,
         ..
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
     let history_url = history_branch_url(owner, repo, None);
@@ -1924,6 +1939,7 @@ async fn render_repo_compare(
             repo: repo.to_string(),
             is_private,
             is_owner,
+            issues_enabled,
             base: commit_ref_view(owner, repo, diff.base),
             head: commit_ref_view(owner, repo, diff.head),
             history_url,
@@ -2052,6 +2068,18 @@ fn parse_issue_number(raw: &str) -> Option<i64> {
 
 fn render_issue_not_found() -> Response {
     render_error_page(StatusCode::NOT_FOUND, "Issue не найден", "Issue not found")
+}
+
+fn render_issues_disabled() -> Response {
+    render_error_page(StatusCode::NOT_FOUND, "Issues отключены", "Issues disabled")
+}
+
+fn require_issues_enabled(metadata: &RepositoryMetadata) -> Result<(), Response> {
+    if metadata.issues_enabled {
+        Ok(())
+    } else {
+        Err(render_issues_disabled())
+    }
 }
 
 fn render_forbidden_issue_action() -> Response {
@@ -2212,6 +2240,7 @@ async fn load_issue_for_read(
     raw_number: &str,
 ) -> Result<(RepositoryMetadata, Issue), Response> {
     let metadata = ensure_read_access(config, owner, repo, username).await?;
+    require_issues_enabled(&metadata)?;
     let Some(number) = parse_issue_number(raw_number) else {
         return Err(render_issue_not_found());
     };
@@ -2241,6 +2270,9 @@ async fn issues_list(
         Ok(metadata) => metadata,
         Err(response) => return response,
     };
+    if let Err(response) = require_issues_enabled(&metadata) {
+        return response;
+    }
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
     let chrome = load_page_chrome(&owner, &repo_path, username.as_deref(), &metadata).await;
     let filter = IssueFilter::parse(query.state.as_deref());
@@ -2402,6 +2434,9 @@ async fn issue_new_form(
         Ok(metadata) => metadata,
         Err(response) => return response,
     };
+    if let Err(response) = require_issues_enabled(&metadata) {
+        return response;
+    }
     let Some(username) = username else {
         return Redirect::to("/login").into_response();
     };
@@ -2430,6 +2465,9 @@ async fn issue_create_submit(
         Ok(metadata) => metadata,
         Err(response) => return response,
     };
+    if let Err(response) = require_issues_enabled(&metadata) {
+        return response;
+    }
     match validate_issue_fields(&form.title, &form.body) {
         Ok((title, body)) => {
             let manager = IssueManager::new(crate::db::get());
@@ -2995,6 +3033,12 @@ struct VisibilityForm {
 }
 
 #[derive(Deserialize)]
+struct RepoActionForm {
+    action: String,
+    enabled: String,
+}
+
+#[derive(Deserialize)]
 struct DefaultBranchForm {
     branch: String,
 }
@@ -3022,6 +3066,8 @@ struct MirrorBranchForm {
 fn settings_message(saved: Option<&str>) -> Option<String> {
     match saved {
         Some("visibility") => Some("Видимость репозитория обновлена".to_string()),
+        Some("issues-enabled") => Some("Issues включены".to_string()),
+        Some("issues-disabled") => Some("Issues отключены".to_string()),
         Some("default-branch") => Some("Ветка по умолчанию обновлена".to_string()),
         Some("mirror") => Some("Настройки зеркала сохранены".to_string()),
         Some("mirror-deleted") => Some("Зеркало отключено".to_string()),
@@ -3145,6 +3191,7 @@ async fn repo_settings(
         }
     };
 
+    let actions_url = format!("/repo/{owner}/{repo}/settings/actions");
     Html(
         SettingsTemplate {
             avatar_initial: avatar_initial(Some(&username)),
@@ -3166,6 +3213,14 @@ async fn repo_settings(
             branches_loaded: upstream.loaded,
             branches_error: upstream.error,
             global_mirror_interval: config.mirror.interval_minutes,
+            actions: vec![RepoActionView {
+                id: "issues".to_string(),
+                title: "Issues".to_string(),
+                description: "Трекер задач и комментарии. Для зеркал отключено по умолчанию."
+                    .to_string(),
+                enabled: metadata.issues_enabled,
+                action_url: actions_url,
+            }],
         }
         .render_or_500(),
     )
@@ -3192,6 +3247,60 @@ fn settings_redirect(owner: &str, repo: &str, saved: Option<&str>, err: Option<&
         url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
     }
     Redirect::to(&url).into_response()
+}
+
+async fn update_repo_action_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<RepoActionForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+    if form.action.trim() != "issues" {
+        return render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Неизвестное действие",
+            "Unknown repository action",
+        );
+    }
+    let enabled = match form.enabled.trim() {
+        "true" => true,
+        "false" => false,
+        _ => {
+            return render_error_page(
+                StatusCode::BAD_REQUEST,
+                "Неверное значение",
+                "Action state must be true or false",
+            );
+        }
+    };
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    match metadata_mgr
+        .set_issues_enabled(&owner, &repo, enabled)
+        .await
+    {
+        Ok(()) => settings_redirect(
+            &owner,
+            &repo,
+            Some(if enabled {
+                "issues-enabled"
+            } else {
+                "issues-disabled"
+            }),
+            None,
+        ),
+        Err(e) => {
+            warn!("Failed to update actions for {owner}/{repo}: {e}");
+            settings_redirect(
+                &owner,
+                &repo,
+                None,
+                Some("Не удалось обновить действия репозитория"),
+            )
+        }
+    }
 }
 
 async fn update_repo_visibility_form(
