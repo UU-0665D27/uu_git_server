@@ -4,11 +4,13 @@ use crate::{
 };
 use bytes::Bytes;
 use russh::{
-    Channel, ChannelId, Preferred,
+    Channel, ChannelId, Preferred, kex,
     keys::{PrivateKey, key::safe_rng, ssh_key::LineEnding},
+    mac,
     server::{self, Auth, Msg, Server as _, Session},
 };
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -61,6 +63,33 @@ pub fn parse_git_command(cmd: &str) -> Option<(&'static str, String)> {
     Some((service, format!("{owner}/{repo}")))
 }
 
+/// Настройки SSH-алгоритмов: только постквантовые гибридные KEX и ETM-MAC.
+///
+/// Классические curve25519-sha256/curve25519-sha256@libssh.org и
+/// encrypt-and-MAC hmac-sha2-512/hmac-sha2-256 намеренно исключены.
+fn ssh_preferred() -> Preferred {
+    let mut preferred = Preferred::default();
+    preferred.kex = Cow::Owned(
+        preferred
+            .kex
+            .iter()
+            .filter(|algorithm| {
+                **algorithm != kex::CURVE25519 && **algorithm != kex::CURVE25519_PRE_RFC_8731
+            })
+            .copied()
+            .collect(),
+    );
+    preferred.mac = Cow::Owned(
+        preferred
+            .mac
+            .iter()
+            .filter(|algorithm| **algorithm != mac::HMAC_SHA512 && **algorithm != mac::HMAC_SHA256)
+            .copied()
+            .collect(),
+    );
+    preferred
+}
+
 pub async fn run_ssh_server(config_git: Config) -> anyhow::Result<()> {
     let key = load_or_generate_host_key()?;
     let config = Arc::new(russh::server::Config {
@@ -68,7 +97,7 @@ pub async fn run_ssh_server(config_git: Config) -> anyhow::Result<()> {
         auth_rejection_time: std::time::Duration::from_secs(3),
         auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
         keys: vec![key],
-        preferred: Preferred::default(),
+        preferred: ssh_preferred(),
         ..Default::default()
     });
 
@@ -533,6 +562,25 @@ pub const SYSCALLS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_algorithms_drop_classical_kex_and_non_etm_macs() {
+        let preferred = ssh_preferred();
+        let kex_names: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).collect();
+        assert!(kex_names.contains(&"mlkem768x25519-sha256"));
+        assert!(kex_names.contains(&"sntrup761x25519-sha512"));
+        assert!(kex_names.contains(&"sntrup761x25519-sha512@openssh.com"));
+        assert!(!kex_names.contains(&"curve25519-sha256"));
+        assert!(!kex_names.contains(&"curve25519-sha256@libssh.org"));
+        let mac_names: Vec<&str> = preferred.mac.iter().map(AsRef::as_ref).collect();
+        assert_eq!(
+            mac_names,
+            vec![
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha2-256-etm@openssh.com",
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn allows_anonymous_none_auth_only_for_public_user() {

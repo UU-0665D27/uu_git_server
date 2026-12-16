@@ -218,7 +218,7 @@ git clone ssh://public@localhost:2222/alice/myrepo.git
 
 Аутентификация — по ключу из `public_keys` пользователя `alice`. Пользователь `public` предназначен только для анонимного чтения публичных репозиториев: для него разрешён вход без ключа (`none`), поэтому `git clone ssh://public@...` работает без настроенного SSH-ключа; приватные репозитории ему недоступны, а push запрещён. Имя репозитория должно быть в формате `owner/repo`.
 
-SSH-сервер (`russh`) поддерживает гибридные постквантовые обмены ключами `mlkem768x25519-sha256` и `sntrup761x25519-sha512` / `sntrup761x25519-sha512@openssh.com` (features `kex-mlkem`, `kex-sntrup`) с откатом на `curve25519-sha256` для старых клиентов. Современный OpenSSH выбирает постквантовый KEX автоматически, поэтому предупреждение «connection is not using a post-quantum key exchange algorithm» не появляется.
+SSH-сервер (`russh`) предлагает только гибридные постквантовые обмены ключами `mlkem768x25519-sha256` и `sntrup761x25519-sha512` / `sntrup761x25519-sha512@openssh.com` (features `kex-mlkem`, `kex-sntrup`); классические `curve25519-sha256` и `curve25519-sha256@libssh.org` намеренно отключены. Из MAC оставлены только ETM-варианты `hmac-sha2-512-etm@openssh.com` и `hmac-sha2-256-etm@openssh.com`, non-ETM `hmac-sha2-512`/`hmac-sha2-256` отключены. Современный OpenSSH выбирает постквантовый KEX автоматически, поэтому предупреждение «connection is not using a post-quantum key exchange algorithm» не появляется.
 
 ## Модель безопасности
 
