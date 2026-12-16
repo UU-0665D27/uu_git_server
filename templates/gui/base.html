@@ -704,6 +704,7 @@
       font-size: 12px;
     }
     .diff-file-index-link:hover { background: var(--bg); text-decoration: none; }
+    .diff-hint { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
     .diff-files { display: flex; flex-direction: column; gap: 16px; }
     .diff-file { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
     .diff-file-head {
@@ -713,9 +714,21 @@
       gap: 8px;
       padding: 8px 12px;
       background: var(--subtle);
-      border-bottom: 1px solid var(--border-muted);
       font-size: 13px;
+      cursor: pointer;
+      list-style: none;
+      user-select: none;
     }
+    .diff-file-head::-webkit-details-marker { display: none; }
+    .diff-file-head:hover { background: #eef1f4; }
+    .diff-file[open] .diff-file-head { border-bottom: 1px solid var(--border-muted); }
+    .diff-file-chevron {
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1;
+      transition: transform 0.15s ease;
+    }
+    .diff-file[open] .diff-file-chevron { transform: rotate(90deg); }
     .diff-path {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-weight: 600;

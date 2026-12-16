@@ -861,6 +861,8 @@ mod tests {
         assert!(page.contains(escaped));
         assert!(!page.contains(payload));
         assert!(page.contains("diff-line-add"));
+        assert!(page.contains("<details class=\"diff-file\""));
+        assert!(page.contains("<summary class=\"diff-file-head\""));
         assert!(page.contains("Файлы коммита"));
     }
 

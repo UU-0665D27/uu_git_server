@@ -25,10 +25,12 @@
       {% endfor %}
     </div>
   {% endif %}
+  <p class="diff-hint">Нажмите на файл, чтобы показать или скрыть его diff.</p>
   <div class="diff-files">
     {% for file in changes.files %}
-      <section class="diff-file" id="{{ file.anchor }}">
-        <div class="diff-file-head">
+      <details class="diff-file" id="{{ file.anchor }}">
+        <summary class="diff-file-head">
+          <span class="diff-file-chevron" aria-hidden="true">▸</span>
           <span class="diff-kind diff-kind-{{ file.kind_class }}">{{ file.kind_label }}</span>
           <span class="diff-path">{{ file.path }}</span>
           {% if let Some(old_path) = file.old_path %}
@@ -40,7 +42,7 @@
               <span class="diff-stat-del">−{{ file.deletions }}</span>
             </span>
           {% endif %}
-        </div>
+        </summary>
         {% if let Some(notice) = file.notice %}
           <div class="diff-notice">{{ notice }}</div>
         {% endif %}
@@ -61,7 +63,23 @@
             {% endfor %}
           </div>
         {% endif %}
-      </section>
+      </details>
     {% endfor %}
   </div>
+  <script>
+    (function () {
+      function openTarget(hash) {
+        if (!hash || hash.length < 2) return;
+        var target = document.getElementById(hash.slice(1));
+        if (target && target.tagName === 'DETAILS') target.open = true;
+      }
+      document.querySelectorAll('.diff-file-index-link').forEach(function (link) {
+        link.addEventListener('click', function () {
+          var href = link.getAttribute('href') || '';
+          if (href.charAt(0) === '#') openTarget(href);
+        });
+      });
+      openTarget(window.location.hash);
+    })();
+  </script>
 {% endif %}
