@@ -66,6 +66,14 @@ pub struct FileEntryView {
     pub size_label: String,
 }
 
+/// Вариант в выпадающем списке веток.
+#[derive(Clone)]
+pub struct BranchOptionView {
+    pub name: String,
+    pub url: String,
+    pub is_current: bool,
+}
+
 // Флаги отображения намеренно плоские: это модель представления, а не домен.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Template)]
@@ -78,10 +86,12 @@ pub struct RepoViewTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
-    pub default_branch: Option<String>,
+    pub branch: Option<String>,
+    pub branches: Vec<BranchOptionView>,
     pub head_short_id: Option<String>,
     pub head_summary: Option<String>,
     pub head_commit_url: String,
+    pub history_url: String,
     pub at_commit: bool,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub parent_url: Option<String>,
@@ -103,10 +113,12 @@ pub struct BlobTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
-    pub default_branch: Option<String>,
+    pub branch: Option<String>,
+    pub branches: Vec<BranchOptionView>,
     pub head_short_id: Option<String>,
     pub head_summary: Option<String>,
     pub head_commit_url: String,
+    pub history_url: String,
     pub at_commit: bool,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub file_name: String,
@@ -140,7 +152,9 @@ pub struct CommitsTemplate {
     pub repo: String,
     pub is_private: bool,
     pub is_owner: bool,
-    pub default_branch: Option<String>,
+    pub branch: Option<String>,
+    pub branches: Vec<BranchOptionView>,
+    pub files_url: String,
     pub commits: Vec<CommitEntryView>,
     pub empty: bool,
     pub prev_url: Option<String>,
@@ -149,12 +163,21 @@ pub struct CommitsTemplate {
     pub ssh_url: String,
 }
 
+/// Ветка, увиденная на upstream-сервере.
+#[derive(Clone)]
+pub struct UpstreamBranchView {
+    pub name: String,
+    pub is_selected: bool,
+}
+
 /// Текущие настройки зеркала для страницы настроек.
 #[derive(Clone)]
 pub struct MirrorView {
     pub url: String,
     pub username: String,
     pub enabled: bool,
+    pub sync_all_branches: bool,
+    pub branches: Vec<String>,
     pub interval_minutes: Option<u64>,
     pub last_sync_label: Option<String>,
     pub last_result: Option<String>,
@@ -177,6 +200,9 @@ pub struct SettingsTemplate {
     pub message: Option<String>,
     pub error: Option<String>,
     pub mirror: Option<MirrorView>,
+    pub upstream_branches: Vec<UpstreamBranchView>,
+    pub branches_loaded: bool,
+    pub branches_error: Option<String>,
     pub global_mirror_interval: u64,
 }
 
@@ -354,6 +380,9 @@ mod tests {
             message: Some(payload.to_string()),
             error: None,
             mirror: None,
+            upstream_branches: Vec::new(),
+            branches_loaded: false,
+            branches_error: None,
             global_mirror_interval: 60,
         }
         .render_or_500();
@@ -374,10 +403,23 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
-            default_branch: Some(payload.to_string()),
+            branch: Some(payload.to_string()),
+            branches: vec![
+                BranchOptionView {
+                    name: payload.to_string(),
+                    url: payload.to_string(),
+                    is_current: true,
+                },
+                BranchOptionView {
+                    name: "main".to_string(),
+                    url: "/repo/main".to_string(),
+                    is_current: false,
+                },
+            ],
             head_short_id: Some(payload.to_string()),
             head_summary: Some(payload.to_string()),
             head_commit_url: payload.to_string(),
+            history_url: payload.to_string(),
             at_commit: true,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -407,10 +449,23 @@ mod tests {
             repo: payload.to_string(),
             is_private: true,
             is_owner: false,
-            default_branch: Some(payload.to_string()),
+            branch: Some(payload.to_string()),
+            branches: vec![
+                BranchOptionView {
+                    name: payload.to_string(),
+                    url: payload.to_string(),
+                    is_current: true,
+                },
+                BranchOptionView {
+                    name: "main".to_string(),
+                    url: "/repo/main".to_string(),
+                    is_current: false,
+                },
+            ],
             head_short_id: Some(payload.to_string()),
             head_summary: Some(payload.to_string()),
             head_commit_url: payload.to_string(),
+            history_url: payload.to_string(),
             at_commit: true,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -462,16 +517,30 @@ mod tests {
                 url: payload.to_string(),
                 username: payload.to_string(),
                 enabled: true,
+                sync_all_branches: false,
+                branches: vec![payload.to_string()],
                 interval_minutes: Some(5),
                 last_sync_label: Some(payload.to_string()),
                 last_result: Some("error".to_string()),
                 last_error: Some(payload.to_string()),
             }),
+            upstream_branches: vec![UpstreamBranchView {
+                name: payload.to_string(),
+                is_selected: false,
+            }],
+            branches_loaded: true,
+            branches_error: Some(payload.to_string()),
             global_mirror_interval: 60,
         }
         .render_or_500();
         assert!(settings.contains(escaped));
         assert!(!settings.contains(payload));
+    }
+
+    #[test]
+    fn templates_escape_repo_and_blob_attribute_breakout_quotes() {
+        let payload = r#"" autofocus onfocus="alert(1)"#;
+        let escaped = "&#34; autofocus onfocus=&#34;alert(1)";
 
         let repo_view = RepoViewTemplate {
             user: Some(payload.to_string()),
@@ -481,10 +550,12 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
-            default_branch: None,
+            branch: None,
+            branches: Vec::new(),
             head_short_id: None,
             head_summary: None,
             head_commit_url: String::new(),
+            history_url: payload.to_string(),
             at_commit: false,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -514,10 +585,12 @@ mod tests {
             repo: payload.to_string(),
             is_private: false,
             is_owner: true,
-            default_branch: None,
+            branch: None,
+            branches: Vec::new(),
             head_short_id: None,
             head_summary: None,
             head_commit_url: String::new(),
+            history_url: payload.to_string(),
             at_commit: false,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -548,7 +621,13 @@ mod tests {
             repo: payload.to_string(),
             is_private: true,
             is_owner: true,
-            default_branch: Some(payload.to_string()),
+            branch: Some(payload.to_string()),
+            branches: vec![BranchOptionView {
+                name: payload.to_string(),
+                url: payload.to_string(),
+                is_current: true,
+            }],
+            files_url: payload.to_string(),
             commits: vec![CommitEntryView {
                 short_id: payload.to_string(),
                 summary: payload.to_string(),

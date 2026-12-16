@@ -11,15 +11,16 @@ use crate::{
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
         repos::{
-            BlobContent, HeadInfo, RepoInfo, TreeEntry, TreeError, blob_view_at, format_size,
-            history_view, scan_repos, tree_view_at,
+            BlobContent, BrowseRef, HeadInfo, RepoInfo, TreeEntry, TreeError, blob_view_at,
+            format_size, history_view, scan_repos, tree_view_at,
         },
         session_store::MongoSessionStore,
         templates::{
-            AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, CommitEntryView,
-            CommitsTemplate, DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView,
-            LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
-            SettingsTemplate, UserSettingsTemplate, format_updated_label,
+            AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
+            Breadcrumb, CommitEntryView, CommitsTemplate, DashboardTemplate, ErrorTemplate,
+            FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500,
+            RepoEntry, RepoViewTemplate, SettingsTemplate, UpstreamBranchView,
+            UserSettingsTemplate, format_updated_label,
         },
     },
 };
@@ -107,6 +108,14 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route(
             "/repo/{owner}/{repo}/settings/mirror/sync",
             post(sync_mirror_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/mirror/branches/add",
+            post(add_mirror_branch_form),
+        )
+        .route(
+            "/repo/{owner}/{repo}/settings/mirror/branches/remove",
+            post(remove_mirror_branch_form),
         )
         .route(
             "/repo/{owner}/{repo}/settings/delete",
@@ -524,8 +533,18 @@ fn parse_commit_rev(rev: &str) -> Option<&str> {
 }
 
 #[derive(Deserialize, Default)]
+struct BrowseQuery {
+    branch: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct CommitsQuery {
     page: Option<String>,
+    branch: Option<String>,
+}
+
+fn clean_branch_query(branch: Option<&str>) -> Option<&str> {
+    branch.map(str::trim).filter(|value| !value.is_empty())
 }
 
 async fn repo_commits(
@@ -540,11 +559,13 @@ async fn repo_commits(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(1)
         .clamp(1, MAX_HISTORY_PAGE);
+    let branch = clean_branch_query(query.branch.as_deref());
     render_repo_commits(
         &config,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
+        branch,
         page,
     )
     .await
@@ -553,8 +574,10 @@ async fn repo_commits(
 async fn repo_view(
     user: Option<AuthUser>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
+    Query(query): Query<BrowseQuery>,
     State(config): State<Config>,
 ) -> Response {
+    let branch = clean_branch_query(query.branch.as_deref());
     render_repo_view(
         &config,
         &owner,
@@ -562,6 +585,7 @@ async fn repo_view(
         user.map(|AuthUser(name)| name),
         Vec::new(),
         None,
+        branch,
     )
     .await
 }
@@ -581,6 +605,7 @@ async fn repo_commit_view(
         user.map(|AuthUser(name)| name),
         Vec::new(),
         Some(rev),
+        None,
     )
     .await
 }
@@ -588,11 +613,13 @@ async fn repo_commit_view(
 async fn repo_tree(
     user: Option<AuthUser>,
     AxumPath((owner, repo, path)): AxumPath<(String, String, String)>,
+    Query(query): Query<BrowseQuery>,
     State(config): State<Config>,
 ) -> Response {
     let Some(components) = parse_tree_path(&path) else {
         return render_path_not_found();
     };
+    let branch = clean_branch_query(query.branch.as_deref());
     render_repo_view(
         &config,
         &owner,
@@ -600,6 +627,7 @@ async fn repo_tree(
         user.map(|AuthUser(name)| name),
         components,
         None,
+        branch,
     )
     .await
 }
@@ -622,6 +650,7 @@ async fn repo_commit_tree(
         user.map(|AuthUser(name)| name),
         components,
         Some(rev),
+        None,
     )
     .await
 }
@@ -629,11 +658,13 @@ async fn repo_commit_tree(
 async fn repo_blob(
     user: Option<AuthUser>,
     AxumPath((owner, repo, path)): AxumPath<(String, String, String)>,
+    Query(query): Query<BrowseQuery>,
     State(config): State<Config>,
 ) -> Response {
     let Some(components) = parse_tree_path(&path) else {
         return render_path_not_found();
     };
+    let branch = clean_branch_query(query.branch.as_deref());
     render_repo_blob(
         &config,
         &owner,
@@ -641,6 +672,7 @@ async fn repo_blob(
         user.map(|AuthUser(name)| name),
         components,
         None,
+        branch,
     )
     .await
 }
@@ -663,6 +695,7 @@ async fn repo_commit_blob(
         user.map(|AuthUser(name)| name),
         components,
         Some(rev),
+        None,
     )
     .await
 }
@@ -673,6 +706,7 @@ fn build_file_entries(
     repo: &str,
     components: &[String],
     rev: Option<&str>,
+    branch: Option<&str>,
 ) -> Vec<FileEntryView> {
     entries
         .iter()
@@ -680,11 +714,11 @@ fn build_file_entries(
             let mut entry_components = components.to_vec();
             entry_components.push(entry.name.clone());
             let url = if entry.is_dir {
-                tree_url_at(owner, repo, rev, &entry_components)
+                tree_url_at(owner, repo, rev, branch, &entry_components)
             } else if entry.is_submodule {
                 String::new()
             } else {
-                blob_url_at(owner, repo, rev, &entry_components)
+                blob_url_at(owner, repo, rev, branch, &entry_components)
             };
             FileEntryView {
                 name: entry.name.clone(),
@@ -730,6 +764,93 @@ fn commit_navigation(
     }
 }
 
+struct RepoPageChrome {
+    is_owner: bool,
+    admin: bool,
+    is_private: bool,
+    ssh_user: String,
+    default_branch: Option<String>,
+}
+
+async fn load_page_chrome(
+    owner: &str,
+    repo_path: &std::path::Path,
+    username: Option<&str>,
+    metadata: &RepositoryMetadata,
+) -> RepoPageChrome {
+    let is_owner = username.is_some_and(|user| user == owner);
+    let admin = match username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
+    let is_private = metadata.visibility == Visibility::Private;
+    let ssh_user = if is_private {
+        username.unwrap_or("public")
+    } else {
+        "public"
+    };
+    RepoPageChrome {
+        is_owner,
+        admin,
+        is_private,
+        ssh_user: ssh_user.to_string(),
+        default_branch: crate::git::default_branch::name(repo_path),
+    }
+}
+
+fn browse_target<'a>(rev: Option<&'a str>, branch: Option<&'a str>) -> BrowseRef<'a> {
+    rev.map(BrowseRef::Commit)
+        .or_else(|| branch.map(BrowseRef::Branch))
+        .unwrap_or(BrowseRef::Default)
+}
+
+fn explicit_branch<'a>(current: Option<&'a str>, default_branch: Option<&str>) -> Option<&'a str> {
+    current.filter(|branch| default_branch != Some(*branch))
+}
+
+fn history_branch_url(owner: &str, repo: &str, branch: Option<&str>) -> String {
+    branch_url(format!("/repo/{owner}/{repo}/commits"), branch)
+}
+
+fn branch_options_for(
+    at_commit: bool,
+    baseline_url: &str,
+    branches: &[String],
+    current: Option<&str>,
+    default_branch: Option<&str>,
+) -> Vec<BranchOptionView> {
+    if at_commit {
+        Vec::new()
+    } else {
+        build_branch_options(baseline_url, branches, current, default_branch)
+    }
+}
+
+fn clone_urls(config: &Config, owner: &str, repo: &str, ssh_user: &str) -> (String, String) {
+    let path = format!("{owner}/{repo}");
+    (
+        format!("http://{}:{}/{path}", config.http.host, config.http.port),
+        format!(
+            "ssh://{ssh_user}@{}:{}/{path}",
+            config.ssh.host, config.ssh.port
+        ),
+    )
+}
+
+fn blob_display(content: BlobContent, size_label: &str) -> (Option<String>, String) {
+    match content {
+        BlobContent::Text(content) => (Some(content), String::new()),
+        BlobContent::Binary => (
+            None,
+            format!("Бинарный файл ({size_label}), содержимое не отображается."),
+        ),
+        BlobContent::TooLarge => (
+            None,
+            format!("Файл слишком большой для просмотра ({size_label})."),
+        ),
+    }
+}
+
 async fn render_repo_view(
     config: &Config,
     owner: &str,
@@ -737,6 +858,7 @@ async fn render_repo_view(
     username: Option<String>,
     components: Vec<String>,
     rev: Option<&str>,
+    branch: Option<&str>,
 ) -> Response {
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
         Ok(metadata) => metadata,
@@ -744,9 +866,10 @@ async fn render_repo_view(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let view = match tree_view_at(&repo_path, rev, &components) {
+    let view = match tree_view_at(&repo_path, browse_target(rev, branch), &components) {
         Ok(view) => view,
         Err(TreeError::CommitNotFound) => return render_commit_not_found(),
+        Err(TreeError::BranchNotFound) => return render_branch_not_found(),
         Err(TreeError::NoHead | TreeError::NotFound | TreeError::NotFile) => {
             return render_path_not_found();
         }
@@ -767,18 +890,14 @@ async fn render_repo_view(
         }
     };
 
-    let is_owner = username.as_deref().is_some_and(|user| user == owner);
-    let admin = match &username {
-        Some(user) => is_admin(user).await,
-        None => false,
-    };
-    let is_private = metadata.visibility == Visibility::Private;
-    let default_branch = view.branch.clone();
-    let ssh_user = if is_private {
-        username.as_deref().unwrap_or("public")
-    } else {
-        "public"
-    };
+    let RepoPageChrome {
+        is_owner,
+        admin,
+        is_private,
+        ssh_user,
+        default_branch,
+    } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
+    let current_branch = view.branch.clone();
     let CommitNavigation {
         at_commit,
         link_rev,
@@ -787,14 +906,30 @@ async fn render_repo_view(
         head_summary,
     } = commit_navigation(owner, repo, view.head.as_ref(), rev);
     let link_rev = link_rev.as_deref();
+    let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
     let empty = view.head.is_none();
-    let breadcrumbs = build_breadcrumbs(owner, repo, link_rev, &components);
+    let breadcrumbs = build_breadcrumbs(owner, repo, link_rev, link_branch, &components);
     let parent_url = components
         .split_last()
-        .map(|(_, parents)| tree_url_at(owner, repo, link_rev, parents));
-
-    let entries = build_file_entries(&view.entries, owner, repo, &components, link_rev);
-    let path = format!("{owner}/{repo}");
+        .map(|(_, parents)| tree_url_at(owner, repo, link_rev, link_branch, parents));
+    let entries = build_file_entries(
+        &view.entries,
+        owner,
+        repo,
+        &components,
+        link_rev,
+        link_branch,
+    );
+    let history_url = history_branch_url(owner, repo, link_branch);
+    let baseline_branch_url = tree_url_at(owner, repo, None, None, &components);
+    let branches = branch_options_for(
+        at_commit,
+        &baseline_branch_url,
+        &view.branches,
+        current_branch.as_deref(),
+        default_branch.as_deref(),
+    );
+    let (http_url, ssh_url) = clone_urls(config, owner, repo, &ssh_user);
 
     Html(
         RepoViewTemplate {
@@ -805,20 +940,19 @@ async fn render_repo_view(
             repo: repo.to_string(),
             is_private,
             is_owner,
-            default_branch,
+            branch: current_branch,
+            branches,
             head_short_id,
             head_summary,
             head_commit_url,
+            history_url,
             at_commit,
             breadcrumbs,
             parent_url,
             entries,
             empty,
-            http_url: format!("http://{}:{}/{path}", config.http.host, config.http.port),
-            ssh_url: format!(
-                "ssh://{ssh_user}@{}:{}/{path}",
-                config.ssh.host, config.ssh.port
-            ),
+            http_url,
+            ssh_url,
         }
         .render_or_500(),
     )
@@ -832,6 +966,7 @@ async fn render_repo_blob(
     username: Option<String>,
     components: Vec<String>,
     rev: Option<&str>,
+    branch: Option<&str>,
 ) -> Response {
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
         Ok(metadata) => metadata,
@@ -839,9 +974,10 @@ async fn render_repo_blob(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let view = match blob_view_at(&repo_path, rev, &components) {
+    let view = match blob_view_at(&repo_path, browse_target(rev, branch), &components) {
         Ok(view) => view,
         Err(TreeError::CommitNotFound) => return render_commit_not_found(),
+        Err(TreeError::BranchNotFound) => return render_branch_not_found(),
         Err(
             TreeError::NoHead | TreeError::NotFound | TreeError::NotDirectory | TreeError::NotFile,
         ) => {
@@ -868,41 +1004,35 @@ async fn render_repo_blob(
         head_summary,
     } = commit_navigation(owner, repo, view.head.as_ref(), rev);
     let link_rev = link_rev.as_deref();
+    let RepoPageChrome {
+        is_owner,
+        admin,
+        is_private,
+        ssh_user,
+        default_branch,
+    } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
+    let current_branch = view.branch.clone();
+    let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
     let parents = &components[..components.len() - 1];
-    let mut breadcrumbs = build_breadcrumbs(owner, repo, link_rev, parents);
+    let mut breadcrumbs = build_breadcrumbs(owner, repo, link_rev, link_branch, parents);
     breadcrumbs.push(Breadcrumb {
         name: file_name.clone(),
         url: String::new(),
     });
 
-    let size = view.size;
-    let size_label = format_size(size);
+    let size_label = format_size(view.size);
     let is_symlink = view.is_symlink;
-    let (content, notice) = match view.content {
-        BlobContent::Text(content) => (Some(content), String::new()),
-        BlobContent::Binary => (
-            None,
-            format!("Бинарный файл ({size_label}), содержимое не отображается."),
-        ),
-        BlobContent::TooLarge => (
-            None,
-            format!("Файл слишком большой для просмотра ({size_label})."),
-        ),
-    };
-
-    let is_owner = username.as_deref().is_some_and(|user| user == owner);
-    let admin = match &username {
-        Some(user) => is_admin(user).await,
-        None => false,
-    };
-    let is_private = metadata.visibility == Visibility::Private;
-    let default_branch = view.branch.clone();
-    let ssh_user = if is_private {
-        username.as_deref().unwrap_or("public")
-    } else {
-        "public"
-    };
-    let path = format!("{owner}/{repo}");
+    let (content, notice) = blob_display(view.content, &size_label);
+    let history_url = history_branch_url(owner, repo, link_branch);
+    let baseline_branch_url = blob_url_at(owner, repo, None, None, &components);
+    let branches = branch_options_for(
+        at_commit,
+        &baseline_branch_url,
+        &view.branches,
+        current_branch.as_deref(),
+        default_branch.as_deref(),
+    );
+    let (http_url, ssh_url) = clone_urls(config, owner, repo, &ssh_user);
 
     Html(
         BlobTemplate {
@@ -913,10 +1043,12 @@ async fn render_repo_blob(
             repo: repo.to_string(),
             is_private,
             is_owner,
-            default_branch,
+            branch: current_branch,
+            branches,
             head_short_id,
             head_summary,
             head_commit_url,
+            history_url,
             at_commit,
             breadcrumbs,
             file_name,
@@ -924,11 +1056,8 @@ async fn render_repo_blob(
             content,
             notice,
             is_symlink,
-            http_url: format!("http://{}:{}/{path}", config.http.host, config.http.port),
-            ssh_url: format!(
-                "ssh://{ssh_user}@{}:{}/{path}",
-                config.ssh.host, config.ssh.port
-            ),
+            http_url,
+            ssh_url,
         }
         .render_or_500(),
     )
@@ -958,27 +1087,73 @@ fn encode_repo_path(components: &[String]) -> String {
         .join("/")
 }
 
-fn repo_base_url(owner: &str, repo: &str, rev: Option<&str>) -> String {
-    rev.map_or_else(
-        || format!("/repo/{owner}/{repo}"),
-        |rev| format!("/repo/{owner}/{repo}/commit/{rev}"),
-    )
-}
-
-fn tree_url_at(owner: &str, repo: &str, rev: Option<&str>, components: &[String]) -> String {
-    let base = repo_base_url(owner, repo, rev);
-    if components.is_empty() {
-        base
-    } else {
-        format!("{base}/tree/{}", encode_repo_path(components))
+fn branch_url(mut url: String, branch: Option<&str>) -> String {
+    if let Some(branch) = branch {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push(separator);
+        url.push_str("branch=");
+        url.push_str(&utf8_percent_encode(branch, NON_ALPHANUMERIC).to_string());
     }
+    url
 }
 
-fn blob_url_at(owner: &str, repo: &str, rev: Option<&str>, components: &[String]) -> String {
-    format!(
-        "{}/blob/{}",
-        repo_base_url(owner, repo, rev),
-        encode_repo_path(components)
+fn build_branch_options(
+    baseline_url: &str,
+    branches: &[String],
+    current: Option<&str>,
+    default_branch: Option<&str>,
+) -> Vec<BranchOptionView> {
+    branches
+        .iter()
+        .map(|branch| {
+            let query_branch = (Some(branch.as_str()) != default_branch).then_some(branch.as_str());
+            BranchOptionView {
+                name: branch.clone(),
+                url: branch_url(baseline_url.to_string(), query_branch),
+                is_current: current == Some(branch.as_str()),
+            }
+        })
+        .collect()
+}
+
+fn tree_url_at(
+    owner: &str,
+    repo: &str,
+    rev: Option<&str>,
+    branch: Option<&str>,
+    components: &[String],
+) -> String {
+    if let Some(rev) = rev {
+        let base = format!("/repo/{owner}/{repo}/commit/{rev}");
+        if components.is_empty() {
+            return base;
+        }
+        return format!("{base}/tree/{}", encode_repo_path(components));
+    }
+    let url = if components.is_empty() {
+        format!("/repo/{owner}/{repo}")
+    } else {
+        format!("/repo/{owner}/{repo}/tree/{}", encode_repo_path(components))
+    };
+    branch_url(url, branch)
+}
+
+fn blob_url_at(
+    owner: &str,
+    repo: &str,
+    rev: Option<&str>,
+    branch: Option<&str>,
+    components: &[String],
+) -> String {
+    if let Some(rev) = rev {
+        return format!(
+            "/repo/{owner}/{repo}/commit/{rev}/blob/{}",
+            encode_repo_path(components)
+        );
+    }
+    branch_url(
+        format!("/repo/{owner}/{repo}/blob/{}", encode_repo_path(components)),
+        branch,
     )
 }
 
@@ -986,6 +1161,7 @@ fn build_breadcrumbs(
     owner: &str,
     repo: &str,
     rev: Option<&str>,
+    branch: Option<&str>,
     components: &[String],
 ) -> Vec<Breadcrumb> {
     let mut breadcrumbs = Vec::with_capacity(components.len());
@@ -994,7 +1170,7 @@ fn build_breadcrumbs(
         accumulated.push(component.clone());
         breadcrumbs.push(Breadcrumb {
             name: component.clone(),
-            url: tree_url_at(owner, repo, rev, &accumulated),
+            url: tree_url_at(owner, repo, rev, branch, &accumulated),
         });
     }
     breadcrumbs
@@ -1020,11 +1196,20 @@ fn render_commit_not_found() -> Response {
     )
 }
 
+fn render_branch_not_found() -> Response {
+    render_error_page(
+        StatusCode::NOT_FOUND,
+        "Ветка не найдена",
+        "Branch not found",
+    )
+}
+
 async fn render_repo_commits(
     config: &Config,
     owner: &str,
     repo: &str,
     username: Option<String>,
+    branch: Option<&str>,
     page: usize,
 ) -> Response {
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
@@ -1033,8 +1218,9 @@ async fn render_repo_commits(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let view = match history_view(&repo_path, page, COMMITS_PER_PAGE) {
+    let view = match history_view(&repo_path, branch, page, COMMITS_PER_PAGE) {
         Ok(view) => view,
+        Err(TreeError::BranchNotFound) => return render_branch_not_found(),
         Err(TreeError::Other(error)) => {
             warn!("Failed to read history for {owner}/{repo}: {error}");
             return render_error_page(
@@ -1052,18 +1238,16 @@ async fn render_repo_commits(
         }
     };
 
-    let is_owner = username.as_deref().is_some_and(|user| user == owner);
-    let admin = match &username {
-        Some(user) => is_admin(user).await,
-        None => false,
-    };
-    let is_private = metadata.visibility == Visibility::Private;
-    let ssh_user = if is_private {
-        username.as_deref().unwrap_or("public")
-    } else {
-        "public"
-    };
-    let empty = view.branch.is_none();
+    let RepoPageChrome {
+        is_owner,
+        admin,
+        is_private,
+        ssh_user,
+        default_branch,
+    } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
+    let current_branch = view.branch;
+    let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
+    let empty = current_branch.is_none();
     let commits = view
         .commits
         .into_iter()
@@ -1080,13 +1264,27 @@ async fn render_repo_commits(
             url: format!("/repo/{owner}/{repo}/commit/{}", commit.id),
         })
         .collect();
-    let prev_url = view
-        .has_prev
-        .then(|| format!("/repo/{owner}/{repo}/commits?page={}", page - 1));
-    let next_url = view
-        .has_next
-        .then(|| format!("/repo/{owner}/{repo}/commits?page={}", page + 1));
-    let path = format!("{owner}/{repo}");
+    let prev_url = view.has_prev.then(|| {
+        branch_url(
+            format!("/repo/{owner}/{repo}/commits?page={}", page - 1),
+            link_branch,
+        )
+    });
+    let next_url = view.has_next.then(|| {
+        branch_url(
+            format!("/repo/{owner}/{repo}/commits?page={}", page + 1),
+            link_branch,
+        )
+    });
+    let baseline_branch_url = format!("/repo/{owner}/{repo}/commits");
+    let branches = build_branch_options(
+        &baseline_branch_url,
+        &view.branches,
+        current_branch.as_deref(),
+        default_branch.as_deref(),
+    );
+    let files_url = tree_url_at(owner, repo, None, link_branch, &[]);
+    let (http_url, ssh_url) = clone_urls(config, owner, repo, &ssh_user);
 
     Html(
         CommitsTemplate {
@@ -1097,16 +1295,15 @@ async fn render_repo_commits(
             repo: repo.to_string(),
             is_private,
             is_owner,
-            default_branch: view.branch,
+            branch: current_branch,
+            branches,
+            files_url,
             commits,
             empty,
             prev_url,
             next_url,
-            http_url: format!("http://{}:{}/{path}", config.http.host, config.http.port),
-            ssh_url: format!(
-                "ssh://{ssh_user}@{}:{}/{path}",
-                config.ssh.host, config.ssh.port
-            ),
+            http_url,
+            ssh_url,
         }
         .render_or_500(),
     )
@@ -1158,6 +1355,7 @@ async fn ensure_read_access(
 struct SettingsQuery {
     saved: Option<String>,
     err: Option<String>,
+    branches: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1176,6 +1374,13 @@ struct MirrorForm {
     interval_minutes: Option<String>,
     #[serde(default)]
     enabled: Option<String>,
+    #[serde(default)]
+    sync_all_branches: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MirrorBranchForm {
+    branch: String,
 }
 
 fn settings_message(saved: Option<&str>) -> Option<String> {
@@ -1184,8 +1389,54 @@ fn settings_message(saved: Option<&str>) -> Option<String> {
         Some("mirror") => Some("Настройки зеркала сохранены".to_string()),
         Some("mirror-deleted") => Some("Зеркало отключено".to_string()),
         Some("mirror-synced") => Some("Синхронизация завершена".to_string()),
+        Some("branch-added") => {
+            Some("Ветка добавлена; синхронизация всех веток отключена".to_string())
+        }
+        Some("branch-removed") => Some("Ветка удалена из синхронизации".to_string()),
         _ => None,
     }
+}
+
+struct UpstreamBranchesState {
+    branches: Vec<UpstreamBranchView>,
+    loaded: bool,
+    error: Option<String>,
+}
+
+async fn load_upstream_branches(
+    repo_path: &std::path::Path,
+    mirror: Option<&MirrorConfig>,
+    requested: bool,
+) -> UpstreamBranchesState {
+    let mut state = UpstreamBranchesState {
+        branches: Vec::new(),
+        loaded: false,
+        error: None,
+    };
+    if !requested {
+        return state;
+    }
+    let Some(mirror) = mirror else {
+        state.error = Some("Сначала сохраните настройки зеркала".to_string());
+        return state;
+    };
+    match mirror::list_upstream_branches(repo_path.to_path_buf(), mirror.clone()).await {
+        Ok(names) => {
+            state.loaded = true;
+            state.branches = names
+                .into_iter()
+                .map(|name| {
+                    let is_selected =
+                        mirror.sync_all_branches || mirror.branches.iter().any(|b| b == &name);
+                    UpstreamBranchView { name, is_selected }
+                })
+                .collect();
+        }
+        Err(error) => {
+            state.error = Some(format!("Не удалось получить ветки upstream: {error:#}"));
+        }
+    }
+    state
 }
 
 async fn repo_settings(
@@ -1225,6 +1476,8 @@ async fn repo_settings(
         url: mirror.url.clone(),
         username: mirror.username.clone(),
         enabled: mirror.enabled,
+        sync_all_branches: mirror.sync_all_branches,
+        branches: mirror.branches.clone(),
         interval_minutes: mirror.interval_minutes,
         last_sync_label: mirror
             .last_sync_at
@@ -1232,6 +1485,12 @@ async fn repo_settings(
         last_result: mirror.last_result.clone(),
         last_error: mirror.last_error.clone(),
     });
+    let upstream = load_upstream_branches(
+        &repo_path,
+        metadata.mirror.as_ref(),
+        query.branches.as_deref() == Some("1"),
+    )
+    .await;
     let message = settings_message(query.saved.as_deref());
     let error = query.err.filter(|message| !message.is_empty());
     let http_url = format!("http://{}:{}/{path}", config.http.host, config.http.port);
@@ -1255,6 +1514,9 @@ async fn repo_settings(
             message,
             error,
             mirror: mirror_view,
+            upstream_branches: upstream.branches,
+            branches_loaded: upstream.loaded,
+            branches_error: upstream.error,
             global_mirror_interval: config.mirror.interval_minutes,
         }
         .render_or_500(),
@@ -1392,6 +1654,10 @@ async fn update_mirror_form(
         username: form.username.trim().to_string(),
         password,
         enabled: form.enabled.is_some(),
+        sync_all_branches: form.sync_all_branches.is_some(),
+        branches: existing
+            .as_ref()
+            .map_or_else(Vec::new, |mirror| mirror.branches.clone()),
         interval_minutes,
         last_sync_at: existing.as_ref().and_then(|mirror| mirror.last_sync_at),
         last_result: existing
@@ -1447,6 +1713,95 @@ async fn sync_mirror_form(
     match mirror::sync_now(&config.general.repos_base, &owner, &repo).await {
         Ok(_) => settings_redirect(&owner, &repo, Some("mirror-synced"), None),
         Err(e) => settings_redirect(&owner, &repo, None, Some(&format!("{e:#}"))),
+    }
+}
+
+async fn add_mirror_branch_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<MirrorBranchForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+    let branch = match mirror::normalize_branch_name(&form.branch) {
+        Ok(branch) => branch,
+        Err(message) => return settings_redirect(&owner, &repo, None, Some(message)),
+    };
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let metadata = match metadata_mgr.get_metadata(&owner, &repo).await {
+        Ok(metadata) => metadata,
+        Err(e) => {
+            warn!("Failed to load metadata for {owner}/{repo}: {e}");
+            return settings_redirect(&owner, &repo, None, Some("Не удалось загрузить метаданные"));
+        }
+    };
+    let Some(mut mirror) = metadata.mirror else {
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Сначала сохраните настройки зеркала"),
+        );
+    };
+    if !mirror.branches.iter().any(|existing| existing == &branch) {
+        mirror.branches.push(branch);
+        mirror.branches.sort();
+    }
+    mirror.sync_all_branches = false;
+    match metadata_mgr.set_mirror(&owner, &repo, &mirror).await {
+        Ok(()) => settings_redirect(&owner, &repo, Some("branch-added"), None),
+        Err(e) => {
+            warn!("Failed to save mirror branches for {owner}/{repo}: {e}");
+            settings_redirect(
+                &owner,
+                &repo,
+                None,
+                Some("Не удалось сохранить список веток"),
+            )
+        }
+    }
+}
+
+async fn remove_mirror_branch_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<MirrorBranchForm>,
+) -> Response {
+    if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
+        return render_access_error(error);
+    }
+    let branch = form.branch.trim();
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let metadata = match metadata_mgr.get_metadata(&owner, &repo).await {
+        Ok(metadata) => metadata,
+        Err(e) => {
+            warn!("Failed to load metadata for {owner}/{repo}: {e}");
+            return settings_redirect(&owner, &repo, None, Some("Не удалось загрузить метаданные"));
+        }
+    };
+    let Some(mut mirror) = metadata.mirror else {
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Сначала сохраните настройки зеркала"),
+        );
+    };
+    mirror.branches.retain(|existing| existing != branch);
+    match metadata_mgr.set_mirror(&owner, &repo, &mirror).await {
+        Ok(()) => settings_redirect(&owner, &repo, Some("branch-removed"), None),
+        Err(e) => {
+            warn!("Failed to save mirror branches for {owner}/{repo}: {e}");
+            settings_redirect(
+                &owner,
+                &repo,
+                None,
+                Some("Не удалось сохранить список веток"),
+            )
+        }
     }
 }
 
@@ -2206,22 +2561,33 @@ mod tests {
     fn encodes_path_segments_for_urls() {
         let components = vec!["src".to_string(), "a b#c?.rs".to_string()];
         assert_eq!(encode_repo_path(&components), "src/a%20b%23c%3F.rs");
-        assert_eq!(tree_url_at("alice", "repo", None, &[]), "/repo/alice/repo");
         assert_eq!(
-            tree_url_at("alice", "repo", None, &components),
+            tree_url_at("alice", "repo", None, None, &[]),
+            "/repo/alice/repo"
+        );
+        assert_eq!(
+            tree_url_at("alice", "repo", None, Some("feature/x"), &[]),
+            "/repo/alice/repo?branch=feature%2Fx"
+        );
+        assert_eq!(
+            tree_url_at("alice", "repo", None, None, &components),
             "/repo/alice/repo/tree/src/a%20b%23c%3F.rs"
         );
         assert_eq!(
-            blob_url_at("alice", "repo", None, &components),
+            blob_url_at("alice", "repo", None, None, &components),
             "/repo/alice/repo/blob/src/a%20b%23c%3F.rs"
         );
         assert_eq!(
-            tree_url_at("alice", "repo", Some("abcdef1"), &[]),
+            tree_url_at("alice", "repo", Some("abcdef1"), None, &[]),
             "/repo/alice/repo/commit/abcdef1"
         );
         assert_eq!(
-            blob_url_at("alice", "repo", Some("abcdef1"), &components),
+            blob_url_at("alice", "repo", Some("abcdef1"), None, &components),
             "/repo/alice/repo/commit/abcdef1/blob/src/a%20b%23c%3F.rs"
+        );
+        assert_eq!(
+            branch_url("/repo/alice/repo/commits?page=2".to_string(), Some("main")),
+            "/repo/alice/repo/commits?page=2&branch=main"
         );
     }
 
@@ -2241,14 +2607,17 @@ mod tests {
     #[test]
     fn builds_cumulative_breadcrumbs() {
         let components = vec!["src".to_string(), "web".to_string()];
-        let crumbs = build_breadcrumbs("alice", "repo", None, &components);
+        let crumbs = build_breadcrumbs("alice", "repo", None, None, &components);
         assert_eq!(crumbs.len(), 2);
         assert_eq!(crumbs[0].name, "src");
         assert_eq!(crumbs[0].url, "/repo/alice/repo/tree/src");
         assert_eq!(crumbs[1].name, "web");
         assert_eq!(crumbs[1].url, "/repo/alice/repo/tree/src/web");
 
-        let crumbs = build_breadcrumbs("alice", "repo", Some("abcdef1"), &components);
+        let crumbs = build_breadcrumbs("alice", "repo", None, Some("dev"), &components);
+        assert_eq!(crumbs[0].url, "/repo/alice/repo/tree/src?branch=dev");
+
+        let crumbs = build_breadcrumbs("alice", "repo", Some("abcdef1"), None, &components);
         assert_eq!(crumbs[0].url, "/repo/alice/repo/commit/abcdef1/tree/src");
         assert_eq!(
             crumbs[1].url,

@@ -330,6 +330,8 @@ pub enum TreeError {
     NoHead,
     /// Запрошенный коммит не найден или идентификатор некорректен.
     CommitNotFound,
+    /// Выбранная ветка не найдена.
+    BranchNotFound,
     /// Запрошенный путь не найден в дереве коммита.
     NotFound,
     /// Запрошенный путь указывает не на каталог.
@@ -358,13 +360,23 @@ pub struct HeadInfo {
     pub summary: String,
 }
 
-/// Содержимое текущего каталога и информация о ветке по умолчанию.
+/// Что именно открыть: ветку по умолчанию, выбранную ветку или коммит.
+#[derive(Debug, Clone, Copy)]
+pub enum BrowseRef<'a> {
+    Default,
+    Branch(&'a str),
+    Commit(&'a str),
+}
+
+/// Содержимое текущего каталога и информация о выбранной ветке.
 #[derive(Debug)]
 pub struct TreeView {
     pub entries: Vec<TreeEntry>,
     pub head: Option<HeadInfo>,
-    /// Реально существующая ветка, содержимое которой показано.
+    /// Реально существующая ветка, содержимое которой показано (если не коммит).
     pub branch: Option<String>,
+    /// Все локальные ветки репозитория.
+    pub branches: Vec<String>,
 }
 
 /// Как показывать содержимое файла.
@@ -384,6 +396,8 @@ pub struct BlobView {
     pub head: Option<HeadInfo>,
     /// Реально существующая ветка, из которой прочитан файл.
     pub branch: Option<String>,
+    /// Все локальные ветки репозитория.
+    pub branches: Vec<String>,
 }
 
 /// Один коммит в списке истории.
@@ -397,11 +411,12 @@ pub struct CommitSummary {
     pub is_merge: bool,
 }
 
-/// История коммитов ветки по умолчанию (постранично).
+/// История коммитов выбранной ветки (постранично).
 #[derive(Debug)]
 pub struct HistoryView {
     pub commits: Vec<CommitSummary>,
     pub branch: Option<String>,
+    pub branches: Vec<String>,
     pub has_prev: bool,
     pub has_next: bool,
 }
@@ -425,28 +440,78 @@ fn head_info(commit: &gix::Commit<'_>) -> HeadInfo {
     }
 }
 
-/// Находит коммит по полному/сокращённому SHA или по ветке по умолчанию.
+/// Список коротких имён локальных веток, отсортированный по алфавиту.
+fn list_branch_names(repo: &gix::Repository) -> Vec<String> {
+    let Ok(platform) = repo.references() else {
+        return Vec::new();
+    };
+    let Ok(iter) = platform.prefixed("refs/heads/") else {
+        return Vec::new();
+    };
+    let mut branches = Vec::new();
+    for reference in iter.flatten() {
+        if reference.try_id().is_none() {
+            continue;
+        }
+        let full_name = reference.name().as_bstr().to_str_lossy().into_owned();
+        if let Some(short) = full_name.strip_prefix("refs/heads/") {
+            branches.push(short.to_string());
+        }
+    }
+    branches.sort();
+    branches.dedup();
+    branches
+}
+
+/// Возвращает идентификатор коммита выбранной локальной ветки.
+fn resolve_branch(
+    repo: &gix::Repository,
+    branch: &str,
+) -> Result<(String, gix::ObjectId), TreeError> {
+    if !list_branch_names(repo).iter().any(|name| name == branch) {
+        return Err(TreeError::BranchNotFound);
+    }
+    let full_name = format!("refs/heads/{branch}");
+    let reference = repo
+        .find_reference(full_name.as_str())
+        .map_err(|_| TreeError::BranchNotFound)?;
+    let id = reference
+        .try_id()
+        .ok_or(TreeError::BranchNotFound)?
+        .detach();
+    Ok((branch.to_string(), id))
+}
+
+/// Находит коммит по полному/сокращённому SHA, выбранной ветке или ветке по умолчанию.
 ///
-/// Возвращает `Ok(None)` только для пустого репозитория без явного `rev`.
+/// Возвращает `Ok(None)` только для пустого репозитория без явного выбора.
 fn resolve_commit<'repo>(
     repo: &'repo gix::Repository,
-    rev: Option<&str>,
+    target: BrowseRef<'_>,
 ) -> Result<Option<(Option<String>, gix::Commit<'repo>)>, TreeError> {
-    if let Some(rev) = rev {
-        let id = repo
-            .rev_parse_single(rev)
-            .map_err(|_| TreeError::CommitNotFound)?;
-        let commit = repo
-            .find_commit(id.detach())
-            .map_err(|_| TreeError::CommitNotFound)?;
-        return Ok(Some((None, commit)));
+    match target {
+        BrowseRef::Commit(rev) => {
+            let id = repo
+                .rev_parse_single(rev)
+                .map_err(|_| TreeError::CommitNotFound)?;
+            let commit = repo
+                .find_commit(id.detach())
+                .map_err(|_| TreeError::CommitNotFound)?;
+            Ok(Some((None, commit)))
+        }
+        BrowseRef::Branch(branch) => {
+            let (name, id) = resolve_branch(repo, branch)?;
+            let commit = repo.find_commit(id).map_err(git_error)?;
+            Ok(Some((Some(name), commit)))
+        }
+        BrowseRef::Default => {
+            let Some(branch) = crate::git::default_branch::resolve(repo) else {
+                return Ok(None);
+            };
+            let commit = repo.find_commit(branch.commit_id).map_err(git_error)?;
+            Ok(Some((Some(branch.name), commit)))
+        }
     }
-
-    let Some(branch) = crate::git::default_branch::resolve(repo) else {
-        return Ok(None);
-    };
-    let commit = repo.find_commit(branch.commit_id).map_err(git_error)?;
-    Ok(Some((Some(branch.name), commit)))
 }
 
 fn open_tree_from<'repo>(
@@ -484,29 +549,31 @@ fn lookup_file<'repo>(
 
 /// Читает список файлов и каталогов по пути `components` от корня ветки по умолчанию.
 pub fn tree_view(path: &Path, components: &[String]) -> Result<TreeView, TreeError> {
-    tree_view_at(path, None, components)
+    tree_view_at(path, BrowseRef::Default, components)
 }
 
-/// Читает список файлов и каталогов по пути `components` в указанном коммите
-/// (или в ветке по умолчанию, если `rev` — `None`).
+/// Читает список файлов и каталогов по пути `components` в выбранной ветке
+/// или коммите.
 pub fn tree_view_at(
     path: &Path,
-    rev: Option<&str>,
+    target: BrowseRef<'_>,
     components: &[String],
 ) -> Result<TreeView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let Some((branch, commit)) = resolve_commit(&repo, rev)? else {
+    let Some((branch, commit)) = resolve_commit(&repo, target)? else {
         return if components.is_empty() {
             Ok(TreeView {
                 entries: Vec::new(),
                 head: None,
                 branch: None,
+                branches: Vec::new(),
             })
         } else {
             Err(TreeError::NoHead)
         };
     };
 
+    let branches = list_branch_names(&repo);
     let head = head_info(&commit);
     let root = commit.tree().map_err(git_error)?;
     let tree = if components.is_empty() {
@@ -546,25 +613,26 @@ pub fn tree_view_at(
         entries,
         head: Some(head),
         branch,
+        branches,
     })
 }
 
 /// Читает файл по пути `components` от корня ветки по умолчанию.
 pub fn blob_view(path: &Path, components: &[String]) -> Result<BlobView, TreeError> {
-    blob_view_at(path, None, components)
+    blob_view_at(path, BrowseRef::Default, components)
 }
 
-/// Читает файл по пути `components` в указанном коммите
-/// (или в ветке по умолчанию, если `rev` — `None`).
+/// Читает файл по пути `components` в выбранной ветке или коммите.
 pub fn blob_view_at(
     path: &Path,
-    rev: Option<&str>,
+    target: BrowseRef<'_>,
     components: &[String],
 ) -> Result<BlobView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let Some((branch, commit)) = resolve_commit(&repo, rev)? else {
+    let Some((branch, commit)) = resolve_commit(&repo, target)? else {
         return Err(TreeError::NoHead);
     };
+    let branches = list_branch_names(&repo);
     let head = head_info(&commit);
     let root = commit.tree().map_err(git_error)?;
     let entry = lookup_file(&root, components)?;
@@ -592,6 +660,7 @@ pub fn blob_view_at(
         is_symlink: kind == EntryKind::Link,
         head: Some(head),
         branch,
+        branches,
     })
 }
 
@@ -599,23 +668,34 @@ fn format_commit_date(time: gix::date::Time) -> String {
     time.format_or_unix(gix::date::time::format::ISO8601)
 }
 
-/// Читает страницу истории коммитов ветки по умолчанию (от новых к старым).
+/// Читает страницу истории коммитов выбранной ветки (от новых к старым).
 ///
+/// `branch` — короткое имя ветки или `None` для ветки по умолчанию.
 /// `page` — номер страницы с единицы, `per_page` — размер страницы.
-pub fn history_view(path: &Path, page: usize, per_page: usize) -> Result<HistoryView, TreeError> {
+pub fn history_view(
+    path: &Path,
+    branch: Option<&str>,
+    page: usize,
+    per_page: usize,
+) -> Result<HistoryView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let Some(branch) = crate::git::default_branch::resolve(&repo) else {
+    let branches = list_branch_names(&repo);
+    let target = branch.map_or(BrowseRef::Default, BrowseRef::Branch);
+    let Some((branch, commit)) = resolve_commit(&repo, target)? else {
         return Ok(HistoryView {
             commits: Vec::new(),
             branch: None,
+            branches,
             has_prev: false,
             has_next: false,
         });
     };
+    let branch_id = commit.id;
     if per_page == 0 {
         return Ok(HistoryView {
             commits: Vec::new(),
-            branch: Some(branch.name),
+            branch,
+            branches,
             has_prev: false,
             has_next: false,
         });
@@ -628,7 +708,7 @@ pub fn history_view(path: &Path, page: usize, per_page: usize) -> Result<History
     let mut has_next = false;
 
     let walk = repo
-        .rev_walk([branch.commit_id])
+        .rev_walk([branch_id])
         .sorting(gix::revision::walk::Sorting::ByCommitTime(
             gix::revision::walk::CommitTimeOrder::NewestFirst,
         ))
@@ -672,7 +752,8 @@ pub fn history_view(path: &Path, page: usize, per_page: usize) -> Result<History
 
     Ok(HistoryView {
         commits,
-        branch: Some(branch.name),
+        branch,
+        branches,
         has_prev: page > 1 && skipped > 0,
         has_next,
     })
@@ -884,7 +965,7 @@ mod tests {
     fn history_is_paginated_newest_first() {
         let (dir, first, second) = repo_with_history();
 
-        let page1 = history_view(dir.path(), 1, 1).unwrap();
+        let page1 = history_view(dir.path(), None, 1, 1).unwrap();
         assert_eq!(page1.branch.as_deref(), Some("main"));
         assert_eq!(page1.commits.len(), 1);
         assert_eq!(page1.commits[0].id, second.to_string());
@@ -894,14 +975,14 @@ mod tests {
         assert!(!page1.has_prev);
         assert!(page1.has_next);
 
-        let page2 = history_view(dir.path(), 2, 1).unwrap();
+        let page2 = history_view(dir.path(), None, 2, 1).unwrap();
         assert_eq!(page2.commits.len(), 1);
         assert_eq!(page2.commits[0].id, first.to_string());
         assert_eq!(page2.commits[0].summary, "first");
         assert!(page2.has_prev);
         assert!(!page2.has_next);
 
-        let page3 = history_view(dir.path(), 3, 1).unwrap();
+        let page3 = history_view(dir.path(), None, 3, 1).unwrap();
         assert!(page3.commits.is_empty());
         assert!(page3.has_prev);
         assert!(!page3.has_next);
@@ -912,7 +993,7 @@ mod tests {
         let (dir, first, _second) = repo_with_history();
         let old_rev = first.to_string();
 
-        let tree = tree_view_at(dir.path(), Some(&old_rev), &[]).unwrap();
+        let tree = tree_view_at(dir.path(), BrowseRef::Commit(&old_rev), &[]).unwrap();
         assert!(tree.branch.is_none());
         assert_eq!(tree.head.as_ref().unwrap().full_id, old_rev);
         assert_eq!(tree.entries.len(), 1);
@@ -920,7 +1001,7 @@ mod tests {
 
         let blob = blob_view_at(
             dir.path(),
-            Some(old_rev.get(..7).unwrap()),
+            BrowseRef::Commit(old_rev.get(..7).unwrap()),
             &["file.txt".to_string()],
         )
         .unwrap();
@@ -935,15 +1016,65 @@ mod tests {
             other => panic!("unexpected content: {other:?}"),
         }
 
-        let missing = tree_view_at(dir.path(), Some("deadbeef1234"), &[]);
+        let missing = tree_view_at(dir.path(), BrowseRef::Commit("deadbeef1234"), &[]);
         assert!(matches!(missing, Err(TreeError::CommitNotFound)));
+    }
+
+    #[test]
+    fn branch_selection_reads_tree_blob_and_history() {
+        let (dir, _first, second) = repo_with_history();
+        let repo = gix::open(dir.path()).unwrap();
+        let dev = write_test_commit(&repo, "dev-only", 300, Some(second), "file.txt", b"dev\n");
+        repo.reference(
+            "refs/heads/feature/dev",
+            dev,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "",
+        )
+        .unwrap();
+        drop(repo);
+
+        let tree = tree_view_at(dir.path(), BrowseRef::Branch("feature/dev"), &[]).unwrap();
+        assert_eq!(tree.branch.as_deref(), Some("feature/dev"));
+        assert_eq!(
+            tree.branches,
+            vec!["feature/dev".to_string(), "main".to_string()]
+        );
+        assert_eq!(tree.head.as_ref().unwrap().summary, "dev-only");
+
+        let blob = blob_view_at(
+            dir.path(),
+            BrowseRef::Branch("feature/dev"),
+            &["file.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(blob.branch.as_deref(), Some("feature/dev"));
+        match blob.content {
+            BlobContent::Text(text) => assert_eq!(text, "dev\n"),
+            other => panic!("unexpected content: {other:?}"),
+        }
+
+        let history = history_view(dir.path(), Some("feature/dev"), 1, 50).unwrap();
+        assert_eq!(history.branch.as_deref(), Some("feature/dev"));
+        assert_eq!(history.commits.len(), 3);
+        assert_eq!(history.commits[0].summary, "dev-only");
+        assert_eq!(history.commits[1].summary, "second");
+        assert_eq!(history.branches.len(), 2);
+
+        let default_tree = tree_view(dir.path(), &[]).unwrap();
+        assert_eq!(default_tree.branch.as_deref(), Some("main"));
+
+        let missing = tree_view_at(dir.path(), BrowseRef::Branch("missing"), &[]);
+        assert!(matches!(missing, Err(TreeError::BranchNotFound)));
+        let missing_history = history_view(dir.path(), Some("missing"), 1, 50);
+        assert!(matches!(missing_history, Err(TreeError::BranchNotFound)));
     }
 
     #[test]
     fn empty_repository_has_empty_history() {
         let dir = tempfile::tempdir().unwrap();
         gix::init_bare(dir.path()).unwrap();
-        let history = history_view(dir.path(), 1, 50).unwrap();
+        let history = history_view(dir.path(), None, 1, 50).unwrap();
         assert!(history.commits.is_empty());
         assert!(history.branch.is_none());
         assert!(!history.has_prev);

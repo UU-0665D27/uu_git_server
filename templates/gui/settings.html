@@ -153,6 +153,71 @@
               </span>
             {% endif %}
           </div>
+          <div class="settings-row">
+            <div>
+              <div class="settings-label">Ветки</div>
+              <div class="settings-hint">
+                {% if m.sync_all_branches %}
+                  Синхронизируются все ветки upstream.
+                {% else %}
+                  Синхронизируются только выбранные ветки
+                  {% if m.branches.is_empty() %}(список пуст){% endif %}.
+                {% endif %}
+              </div>
+              {% if !m.branches.is_empty() %}
+                <ul class="mirror-branch-list">
+                  {% for b in m.branches %}
+                    <li class="mirror-branch-item">
+                      <code>{{ b }}</code>
+                      <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/mirror/branches/remove" style="margin:0">
+                        <input type="hidden" name="branch" value="{{ b }}">
+                        <button type="submit" class="btn btn-sm">Убрать</button>
+                      </form>
+                    </li>
+                  {% endfor %}
+                </ul>
+              {% endif %}
+            </div>
+          </div>
+          <div class="settings-actions">
+            <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings?branches=1#mirror">Запросить ветки upstream</a>
+          </div>
+          {% if let Some(err) = branches_error %}
+            <p class="todo-note">Не удалось получить ветки: {{ err }}</p>
+          {% endif %}
+          {% if branches_loaded %}
+            <div class="mirror-branch-panel">
+              <div class="settings-label">Доступные ветки upstream</div>
+              {% if upstream_branches.is_empty() %}
+                <p class="settings-hint">На upstream нет веток.</p>
+              {% else %}
+                <ul class="mirror-branch-list">
+                  {% for b in upstream_branches %}
+                    <li class="mirror-branch-item">
+                      <code>{{ b.name }}</code>
+                      {% if b.is_selected %}
+                        <span class="badge badge-muted">выбрана</span>
+                      {% else %}
+                        <form method="post" action="/repo/{{ owner }}/{{ repo }}/settings/mirror/branches/add" style="margin:0">
+                          <input type="hidden" name="branch" value="{{ b.name }}">
+                          <button type="submit" class="btn btn-sm">Добавить</button>
+                        </form>
+                      {% endif %}
+                    </li>
+                  {% endfor %}
+                </ul>
+              {% endif %}
+            </div>
+          {% endif %}
+          <form class="settings-form mirror-add-branch" method="post" action="/repo/{{ owner }}/{{ repo }}/settings/mirror/branches/add">
+            <div class="settings-field">
+              <label for="mirror-add-branch">Добавить ветку вручную</label>
+              <div class="mirror-branch-add-row">
+                <input id="mirror-add-branch" name="branch" type="text" placeholder="main" autocomplete="off" required>
+                <button type="submit" class="btn">Добавить ветку</button>
+              </div>
+            </div>
+          </form>
           {% if let Some(err) = m.last_error %}
             <p class="todo-note">Последняя ошибка: {{ err }}</p>
           {% endif %}
@@ -189,6 +254,14 @@
             <input type="checkbox" name="enabled" value="on" {% if let Some(m) = mirror %}{% if m.enabled %}checked{% endif %}{% else %}checked{% endif %}>
             Обновлять по таймеру
           </label>
+          <label class="settings-checkbox">
+            <input type="checkbox" name="sync_all_branches" value="on" {% if let Some(m) = mirror %}{% if m.sync_all_branches %}checked{% endif %}{% else %}checked{% endif %}>
+            Синхронизировать все ветки
+          </label>
+          <p class="settings-hint">
+            Если выключить, синхронизируются только добавленные ветки (список выше);
+            теги синхронизируются всегда.
+          </p>
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary">Сохранить зеркало</button>
           </div>

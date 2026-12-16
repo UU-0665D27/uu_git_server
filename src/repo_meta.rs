@@ -46,6 +46,13 @@ pub struct MirrorConfig {
     /// Выполнять ли синхронизацию по таймеру.
     #[serde(default = "default_mirror_enabled")]
     pub enabled: bool,
+    /// Синхронизировать все ветки upstream. Старые документы без поля
+    /// сохраняют прежнее поведение (все ветки).
+    #[serde(default = "default_sync_all_branches")]
+    pub sync_all_branches: bool,
+    /// Короткие имена отдельных веток upstream, если `sync_all_branches = false`.
+    #[serde(default)]
+    pub branches: Vec<String>,
     /// Собственный интервал в минутах; `None` — глобальный из config.toml.
     #[serde(default)]
     pub interval_minutes: Option<u64>,
@@ -61,6 +68,10 @@ pub struct MirrorConfig {
 }
 
 const fn default_mirror_enabled() -> bool {
+    true
+}
+
+const fn default_sync_all_branches() -> bool {
     true
 }
 

@@ -3,10 +3,10 @@
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
 use uu_git_server::web::gui::templates::{
-    AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, CommitEntryView,
-    CommitsTemplate, DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView,
-    LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
-    SettingsTemplate, UserSettingsTemplate,
+    AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView, Breadcrumb,
+    CommitEntryView, CommitsTemplate, DashboardTemplate, ErrorTemplate, FileEntryView,
+    LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry,
+    RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -145,11 +145,19 @@ fuzz_target!(|data: &[u8]| {
             url: raw.clone(),
             username: raw.clone(),
             enabled: true,
+            sync_all_branches: false,
+            branches: vec![raw.clone()],
             interval_minutes: Some(5),
             last_sync_label: Some(raw.clone()),
             last_result: Some("error".to_string()),
             last_error: Some(raw.clone()),
         }),
+        upstream_branches: vec![UpstreamBranchView {
+            name: raw.clone(),
+            is_selected: false,
+        }],
+        branches_loaded: true,
+        branches_error: Some(raw.clone()),
         global_mirror_interval: 60,
     }
     .render_or_500();
@@ -164,10 +172,23 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: false,
         is_owner: true,
-        default_branch: Some(raw.clone()),
+        branch: Some(raw.clone()),
+        branches: vec![
+            BranchOptionView {
+                name: raw.clone(),
+                url: raw.clone(),
+                is_current: true,
+            },
+            BranchOptionView {
+                name: "main".to_string(),
+                url: "/repo/main".to_string(),
+                is_current: false,
+            },
+        ],
         head_short_id: Some(raw.clone()),
         head_summary: Some(raw.clone()),
         head_commit_url: raw.clone(),
+        history_url: raw.clone(),
         at_commit: true,
         breadcrumbs: vec![Breadcrumb {
             name: raw.clone(),
@@ -197,10 +218,23 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: true,
         is_owner: false,
-        default_branch: Some(raw.clone()),
+        branch: Some(raw.clone()),
+        branches: vec![
+            BranchOptionView {
+                name: raw.clone(),
+                url: raw.clone(),
+                is_current: true,
+            },
+            BranchOptionView {
+                name: "main".to_string(),
+                url: "/repo/main".to_string(),
+                is_current: false,
+            },
+        ],
         head_short_id: Some(raw.clone()),
         head_summary: Some(raw.clone()),
         head_commit_url: raw.clone(),
+        history_url: raw.clone(),
         at_commit: true,
         breadcrumbs: vec![Breadcrumb {
             name: raw.clone(),
@@ -226,7 +260,13 @@ fuzz_target!(|data: &[u8]| {
         repo: raw.clone(),
         is_private: true,
         is_owner: true,
-        default_branch: Some(raw.clone()),
+        branch: Some(raw.clone()),
+        branches: vec![BranchOptionView {
+            name: raw.clone(),
+            url: raw.clone(),
+            is_current: true,
+        }],
+        files_url: raw.clone(),
         commits: vec![CommitEntryView {
             short_id: raw.clone(),
             summary: raw.clone(),

@@ -49,10 +49,23 @@
   </div>
 
   <div class="repo-subbar">
-    {% if let Some(branch) = default_branch %}
-      <span class="branch-chip">{{ branch }}</span>
+    {% if let Some(branch) = branch %}
+      {% if branches.len() > 1 %}
+        <details class="branch-picker">
+          <summary class="branch-chip">{{ branch }} <span class="branch-caret">▾</span></summary>
+          <div class="branch-menu">
+            {% for b in branches %}
+              <a class="branch-option{% if b.is_current %} current{% endif %}" href="{{ b.url }}">{{ b.name }}</a>
+            {% endfor %}
+          </div>
+        </details>
+      {% else %}
+        <span class="branch-chip">{{ branch }}</span>
+      {% endif %}
     {% endif %}
-    <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}">Файлы</a>
+    <div class="subbar-actions">
+      <a class="btn btn-sm" href="{{ files_url }}">Файлы</a>
+    </div>
   </div>
 
   {% if empty %}

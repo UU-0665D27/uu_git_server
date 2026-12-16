@@ -4,9 +4,10 @@
 //! `MirrorConfig`. Планировщик раз в `[mirror] tick_seconds` смотрит, какие
 //! зеркала пора обновить, и запускает fetch в `spawn_blocking`.
 //!
-//! Синхронизация всегда принудительная для `refs/heads/*` и `refs/tags/*`,
-//! удалённые на upstream ветки/теги удаляются локально. `HEAD` зеркала
-//! переставляется на ветку по умолчанию upstream.
+//! Синхронизация принудительная. По умолчанию берутся все ветки upstream
+//! (`sync_all_branches = true`), либо только выбранные `branches`; теги
+//! синхронизируются всегда. Лишние локальные ветки/теги удаляются, `HEAD`
+//! переставляется на ветку по умолчанию upstream (или на доступную ветку).
 
 use crate::{
     config::Config,
@@ -15,7 +16,7 @@ use crate::{
 use gix::bstr::ByteSlice;
 use gix::remote::{Direction, fetch::Tags};
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -178,6 +179,108 @@ pub async fn sync_now(repos_base: &Path, owner: &str, repo: &str) -> anyhow::Res
     status
 }
 
+/// Проверяет и нормализует короткое имя ветки из формы/query.
+pub fn normalize_branch_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Имя ветки не может быть пустым");
+    }
+    let name = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+    if name.is_empty() {
+        return Err("Имя ветки не может быть пустым");
+    }
+    if name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || name.split('/').any(|part| {
+            part.is_empty()
+                || part.starts_with('.')
+                || Path::new(part).extension().is_some_and(|ext| ext == "lock")
+        })
+    {
+        return Err("Недопустимое имя ветки");
+    }
+    Ok(name.to_string())
+}
+
+fn fetch_refspecs(mirror: &MirrorConfig) -> Vec<String> {
+    let mut specs = Vec::new();
+    if mirror.sync_all_branches {
+        specs.push("+refs/heads/*:refs/heads/*".to_string());
+    } else {
+        for branch in &mirror.branches {
+            specs.push(format!("+refs/heads/{branch}:refs/heads/{branch}"));
+        }
+    }
+    specs.push("+refs/tags/*:refs/tags/*".to_string());
+    specs
+}
+
+/// Разделяет рекламируемые upstream ссылки на ветки и теги.
+fn remote_names(
+    remote_refs: &[gix::protocol::handshake::Ref],
+) -> (BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>) {
+    let mut branches = BTreeSet::new();
+    let mut tags = BTreeSet::new();
+    for reference in remote_refs {
+        let full_ref_name = match reference {
+            gix::protocol::handshake::Ref::Direct { full_ref_name, .. }
+            | gix::protocol::handshake::Ref::Peeled { full_ref_name, .. } => full_ref_name,
+            gix::protocol::handshake::Ref::Symbolic { .. }
+            | gix::protocol::handshake::Ref::Unborn { .. } => continue,
+        };
+        let bytes: &[u8] = full_ref_name.as_bstr();
+        if bytes.starts_with(b"refs/heads/") {
+            branches.insert(bytes.to_vec());
+        } else if bytes.starts_with(b"refs/tags/") {
+            tags.insert(bytes.to_vec());
+        }
+    }
+    (branches, tags)
+}
+
+/// Набор ссылок, которые должны остаться локально после синхронизации.
+struct RefSelection {
+    keep_branches: BTreeSet<Vec<u8>>,
+    keep_refs: BTreeSet<Vec<u8>>,
+}
+
+fn select_refs(
+    remote_refs: &[gix::protocol::handshake::Ref],
+    mirror: &MirrorConfig,
+) -> anyhow::Result<RefSelection> {
+    let (remote_branches, remote_tags) = remote_names(remote_refs);
+    let mut keep_branches = BTreeSet::new();
+    if mirror.sync_all_branches {
+        keep_branches.extend(remote_branches);
+    } else {
+        if mirror.branches.is_empty() {
+            anyhow::bail!("Не выбрано ни одной ветки для синхронизации");
+        }
+        for branch in &mirror.branches {
+            let full_name = format!("refs/heads/{branch}").into_bytes();
+            if !remote_branches.contains(&full_name) {
+                anyhow::bail!("Ветка '{branch}' не найдена на upstream");
+            }
+            keep_branches.insert(full_name);
+        }
+    }
+    let mut keep_refs = keep_branches.clone();
+    keep_refs.extend(remote_tags);
+    Ok(RefSelection {
+        keep_branches,
+        keep_refs,
+    })
+}
+
 async fn run_fetch(repo_path: PathBuf, mirror: MirrorConfig) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || fetch_blocking(&repo_path, &mirror))
         .await
@@ -185,6 +288,70 @@ async fn run_fetch(repo_path: PathBuf, mirror: MirrorConfig) -> anyhow::Result<S
 }
 
 fn fetch_blocking(repo_path: &Path, mirror: &MirrorConfig) -> anyhow::Result<String> {
+    let repo = gix::open(repo_path)
+        .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", repo_path.display()))?;
+    let url = gix::url::parse(mirror.url.as_str())?;
+    let refspecs = fetch_refspecs(mirror);
+    let remote = repo
+        .remote_at(url)?
+        .with_refspecs(refspecs.iter().map(String::as_str), Direction::Fetch)?
+        .with_fetch_tags(Tags::None);
+
+    let mut connection = remote.connect(Direction::Fetch)?;
+    if !mirror.username.is_empty() {
+        let username = mirror.username.clone();
+        let password = mirror.password.clone();
+        connection = connection.with_credentials(move |action| {
+            let gix::credentials::helper::Action::Get(context) = action else {
+                return Ok(None);
+            };
+            let next = gix::credentials::helper::NextAction::from(context);
+            Ok(Some(gix::credentials::protocol::Outcome {
+                credentials: gix::sec::identity::Credentials::UsernamePassword {
+                    username: username.clone(),
+                    password: password.clone(),
+                    oauth_refresh_token: None,
+                },
+                next,
+            }))
+        });
+    }
+
+    let prepare = connection.prepare_fetch(
+        gix::progress::Discard,
+        gix::remote::ref_map::Options::default(),
+    )?;
+    let selection = select_refs(&prepare.ref_map().remote_refs, mirror)?;
+    let outcome = prepare.receive(gix::progress::Discard, &AtomicBool::new(false))?;
+
+    prune_unwanted_refs(&repo, &selection.keep_refs)?;
+    update_head(
+        &repo,
+        &outcome.ref_map.remote_refs,
+        &selection.keep_branches,
+    )?;
+
+    let changed = matches!(outcome.status, gix::remote::fetch::Status::Change { .. });
+    Ok(format!(
+        "refs in map: {}, pack received: {changed}",
+        outcome.ref_map.mappings.len()
+    ))
+}
+
+/// Возвращает список веток, доступных на upstream (без скачивания объектов).
+pub async fn list_upstream_branches(
+    repo_path: PathBuf,
+    mirror: MirrorConfig,
+) -> anyhow::Result<Vec<String>> {
+    tokio::task::spawn_blocking(move || list_upstream_branches_blocking(&repo_path, &mirror))
+        .await
+        .map_err(|e| anyhow::anyhow!("mirror branch listing task panicked: {e}"))?
+}
+
+fn list_upstream_branches_blocking(
+    repo_path: &Path,
+    mirror: &MirrorConfig,
+) -> anyhow::Result<Vec<String>> {
     let repo = gix::open(repo_path)
         .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", repo_path.display()))?;
     let url = gix::url::parse(mirror.url.as_str())?;
@@ -216,47 +383,32 @@ fn fetch_blocking(repo_path: &Path, mirror: &MirrorConfig) -> anyhow::Result<Str
         });
     }
 
-    let prepare = connection.prepare_fetch(
+    let (ref_map, _handshake) = connection.ref_map(
         gix::progress::Discard,
         gix::remote::ref_map::Options::default(),
     )?;
-    let outcome = prepare.receive(gix::progress::Discard, &AtomicBool::new(false))?;
-
-    let remote_refs = remote_ref_names(&outcome.ref_map.remote_refs);
-    prune_missing_refs(&repo, &remote_refs)?;
-    update_head(&repo, &outcome.ref_map.remote_refs)?;
-
-    let changed = matches!(outcome.status, gix::remote::fetch::Status::Change { .. });
-    Ok(format!(
-        "refs in map: {}, pack received: {changed}",
-        outcome.ref_map.mappings.len()
-    ))
-}
-
-fn remote_ref_names(remote_refs: &[gix::protocol::handshake::Ref]) -> HashSet<Vec<u8>> {
-    remote_refs
+    let (remote_branches, _tags) = remote_names(&ref_map.remote_refs);
+    let mut branches: Vec<String> = remote_branches
         .iter()
-        .map(|reference| match reference {
-            gix::protocol::handshake::Ref::Direct { full_ref_name, .. }
-            | gix::protocol::handshake::Ref::Peeled { full_ref_name, .. } => full_ref_name.to_vec(),
-            gix::protocol::handshake::Ref::Symbolic { target, .. }
-            | gix::protocol::handshake::Ref::Unborn { target, .. } => target.to_vec(),
+        .filter_map(|full_name| {
+            full_name
+                .strip_prefix(b"refs/heads/")
+                .map(|name| String::from_utf8_lossy(name).into_owned())
         })
-        .collect()
+        .collect();
+    branches.sort();
+    Ok(branches)
 }
 
-/// Удаляет локальные ветки и теги, которых больше нет на upstream.
-fn prune_missing_refs(
-    repo: &gix::Repository,
-    remote_refs: &HashSet<Vec<u8>>,
-) -> anyhow::Result<()> {
+/// Удаляет локальные ветки и теги, не входящие в выбранный набор.
+fn prune_unwanted_refs(repo: &gix::Repository, keep: &BTreeSet<Vec<u8>>) -> anyhow::Result<()> {
     let mut stale = Vec::new();
     for reference in repo.references()?.all()? {
         let reference = reference?;
         let name = reference.name();
         let bytes: &[u8] = name.as_bstr();
         let managed = bytes.starts_with(b"refs/heads/") || bytes.starts_with(b"refs/tags/");
-        if managed && !remote_refs.contains(bytes) {
+        if managed && !keep.contains(bytes) {
             stale.push(name.to_owned());
         }
     }
@@ -269,12 +421,8 @@ fn prune_missing_refs(
     Ok(())
 }
 
-/// Переставляет `HEAD` bare-репозитория на ветку по умолчанию upstream.
-fn update_head(
-    repo: &gix::Repository,
-    remote_refs: &[gix::protocol::handshake::Ref],
-) -> anyhow::Result<()> {
-    let Some(target) = remote_refs.iter().find_map(|reference| match reference {
+fn upstream_head_target(remote_refs: &[gix::protocol::handshake::Ref]) -> Option<Vec<u8>> {
+    remote_refs.iter().find_map(|reference| match reference {
         gix::protocol::handshake::Ref::Symbolic {
             full_ref_name,
             target,
@@ -284,15 +432,33 @@ fn update_head(
             full_ref_name,
             target,
             ..
-        } if full_ref_name.to_str_lossy() == "HEAD" => Some(target.clone()),
+        } if full_ref_name.to_str_lossy() == "HEAD" => Some(target.to_vec()),
         _ => None,
-    }) else {
+    })
+}
+
+/// Переставляет `HEAD` на ветку по умолчанию upstream, если она синхронизируется;
+/// иначе — на master/main/первую доступную ветку.
+fn update_head(
+    repo: &gix::Repository,
+    remote_refs: &[gix::protocol::handshake::Ref],
+    keep_branches: &BTreeSet<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let upstream_target = upstream_head_target(remote_refs)
+        .filter(|target| target.starts_with(b"refs/heads/") && keep_branches.contains(target));
+    let target = upstream_target.or_else(|| {
+        [b"refs/heads/master".as_slice(), b"refs/heads/main"]
+            .into_iter()
+            .find_map(|preferred| {
+                keep_branches
+                    .contains(preferred)
+                    .then(|| preferred.to_vec())
+            })
+            .or_else(|| keep_branches.iter().next().cloned())
+    });
+    let Some(target) = target else {
         return Ok(());
     };
-
-    if !target.starts_with(b"refs/heads/") {
-        return Ok(());
-    }
 
     let head_path = repo.path().join("HEAD");
     std::fs::write(&head_path, format!("ref: {}\n", target.to_str_lossy()))
@@ -319,6 +485,8 @@ mod tests {
             username: String::new(),
             password: String::new(),
             enabled: true,
+            sync_all_branches: true,
+            branches: Vec::new(),
             interval_minutes: None,
             last_sync_at: Some(1_000),
             last_result: None,
@@ -332,5 +500,166 @@ mod tests {
         let jitter = stable_jitter("alice", "repo", 600);
         assert!(!is_due(&entry, 10, 1_000 + 600 + jitter - 1, 0));
         assert!(is_due(&entry, 10, 1_000 + 600 + jitter, 0));
+    }
+
+    fn mirror_config(sync_all: bool, branches: &[&str]) -> MirrorConfig {
+        MirrorConfig {
+            url: "https://example.com/repo".to_string(),
+            username: String::new(),
+            password: String::new(),
+            enabled: true,
+            sync_all_branches: sync_all,
+            branches: branches.iter().map(ToString::to_string).collect(),
+            interval_minutes: None,
+            last_sync_at: None,
+            last_result: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn fetch_refspecs_cover_all_or_selected_branches() {
+        assert_eq!(
+            fetch_refspecs(&mirror_config(true, &[])),
+            vec![
+                "+refs/heads/*:refs/heads/*".to_string(),
+                "+refs/tags/*:refs/tags/*".to_string()
+            ]
+        );
+        assert_eq!(
+            fetch_refspecs(&mirror_config(false, &["main", "release/1"])),
+            vec![
+                "+refs/heads/main:refs/heads/main".to_string(),
+                "+refs/heads/release/1:refs/heads/release/1".to_string(),
+                "+refs/tags/*:refs/tags/*".to_string()
+            ]
+        );
+    }
+
+    fn remote_direct(name: &str) -> gix::protocol::handshake::Ref {
+        gix::protocol::handshake::Ref::Direct {
+            full_ref_name: name.into(),
+            object: gix::ObjectId::null(gix::hash::Kind::Sha1),
+        }
+    }
+
+    fn remote_head(target: &str) -> gix::protocol::handshake::Ref {
+        gix::protocol::handshake::Ref::Symbolic {
+            full_ref_name: "HEAD".into(),
+            target: target.into(),
+            tag: None,
+            object: gix::ObjectId::null(gix::hash::Kind::Sha1),
+        }
+    }
+
+    #[test]
+    fn selection_keeps_all_or_only_selected_branches_and_tags() {
+        let refs = vec![
+            remote_direct("refs/heads/main"),
+            remote_direct("refs/heads/dev"),
+            remote_direct("refs/tags/v1"),
+        ];
+
+        let all = select_refs(&refs, &mirror_config(true, &[])).unwrap();
+        assert!(all.keep_branches.contains(b"refs/heads/main".as_slice()));
+        assert!(all.keep_branches.contains(b"refs/heads/dev".as_slice()));
+        assert!(all.keep_refs.contains(b"refs/tags/v1".as_slice()));
+
+        let selected = select_refs(&refs, &mirror_config(false, &["dev"])).unwrap();
+        assert!(
+            !selected
+                .keep_branches
+                .contains(b"refs/heads/main".as_slice())
+        );
+        assert!(
+            selected
+                .keep_branches
+                .contains(b"refs/heads/dev".as_slice())
+        );
+        assert!(selected.keep_refs.contains(b"refs/tags/v1".as_slice()));
+
+        let missing = select_refs(&refs, &mirror_config(false, &["absent"]));
+        assert!(missing.is_err());
+
+        let empty = select_refs(&refs, &mirror_config(false, &[]));
+        assert!(empty.is_err());
+    }
+
+    #[test]
+    fn prune_removes_only_branches_and_tags_outside_keep_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let oid = gix::ObjectId::null(gix::hash::Kind::Sha1);
+        for name in [
+            "refs/heads/main",
+            "refs/heads/dev",
+            "refs/tags/v1",
+            "refs/notes/keep-me",
+        ] {
+            repo.reference(name, oid, gix::refs::transaction::PreviousValue::Any, "")
+                .unwrap();
+        }
+        let mut keep = BTreeSet::new();
+        keep.insert(b"refs/heads/main".to_vec());
+        keep.insert(b"refs/tags/v1".to_vec());
+        prune_unwanted_refs(&repo, &keep).unwrap();
+
+        let names: Vec<String> = repo
+            .references()
+            .unwrap()
+            .all()
+            .unwrap()
+            .map(|r| String::from_utf8_lossy(r.unwrap().name().as_bstr()).into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "refs/heads/main".to_string(),
+                "refs/notes/keep-me".to_string(),
+                "refs/tags/v1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_head_prefers_upstream_or_available_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let refs = vec![
+            remote_head("refs/heads/main"),
+            remote_direct("refs/heads/main"),
+            remote_direct("refs/heads/dev"),
+        ];
+
+        let mut keep = BTreeSet::new();
+        keep.insert(b"refs/heads/dev".to_vec());
+        update_head(&repo, &refs, &keep).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
+            "ref: refs/heads/dev\n"
+        );
+
+        let mut keep = BTreeSet::new();
+        keep.insert(b"refs/heads/main".to_vec());
+        keep.insert(b"refs/heads/dev".to_vec());
+        update_head(&repo, &refs, &keep).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+    }
+
+    #[test]
+    fn branch_names_are_normalized_and_validated() {
+        assert_eq!(normalize_branch_name(" main "), Ok("main".to_string()));
+        assert_eq!(
+            normalize_branch_name("refs/heads/feature/x"),
+            Ok("feature/x".to_string())
+        );
+        assert!(normalize_branch_name("").is_err());
+        assert!(normalize_branch_name("bad..name").is_err());
+        assert!(normalize_branch_name("bad name").is_err());
+        assert!(normalize_branch_name("/leading").is_err());
+        assert!(normalize_branch_name("a.lock").is_err());
     }
 }
