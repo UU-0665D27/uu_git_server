@@ -32,7 +32,7 @@ use axum::{
     extract::{
         FromRequestParts, OptionalFromRequestParts, Path as AxumPath, Query, RawQuery, State,
     },
-    http::{StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, header::HOST, request::Parts},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
@@ -354,16 +354,19 @@ struct DashboardQuery {
 
 async fn dashboard(
     State(config): State<Config>,
+    headers: HeaderMap,
     user: Option<AuthUser>,
     Query(query): Query<DashboardQuery>,
 ) -> Response {
     let username = user.map(|AuthUser(u)| u);
     let message = query.msg.filter(|message| !message.is_empty());
-    render_dashboard(&config, username, message, None).await
+    let authority = request_authority(&headers, &config);
+    render_dashboard(&config, &authority, username, message, None).await
 }
 
 async fn render_dashboard(
     config: &Config,
+    authority: &str,
     username: Option<String>,
     message: Option<String>,
     error: Option<String>,
@@ -437,7 +440,7 @@ async fn render_dashboard(
             languages.insert(language.name.to_string());
         }
         repos.push(build_repo_entry(
-            &info, &metadata, is_owner, ssh_user, config, now_ts,
+            &info, &metadata, is_owner, ssh_user, config, authority, now_ts,
         ));
     }
 
@@ -480,15 +483,14 @@ fn build_repo_entry(
     is_owner: bool,
     ssh_user: &str,
     config: &Config,
+    authority: &str,
     now_ts: i64,
 ) -> RepoEntry {
     let path = format!("{}/{}", info.owner, info.repo);
+    let (http_url, ssh_url) = clone_urls(config, authority, &info.owner, &info.repo, ssh_user);
     RepoEntry {
-        http_url: format!("http://{}:{}/{path}", config.http.host, config.http.port),
-        ssh_url: format!(
-            "ssh://{ssh_user}@{}:{}/{path}",
-            config.ssh.host, config.ssh.port
-        ),
+        http_url,
+        ssh_url,
         path,
         is_private: metadata.visibility == Visibility::Private,
         is_owner,
@@ -528,11 +530,20 @@ fn validate_repo_name(name: &str) -> Result<(), &'static str> {
 async fn create_repo(
     AuthUser(username): AuthUser,
     State(config): State<Config>,
+    headers: HeaderMap,
     Form(form): Form<CreateRepoForm>,
 ) -> Response {
     let name = form.name.trim();
+    let authority = request_authority(&headers, &config);
     if let Err(message) = validate_repo_name(name) {
-        return render_dashboard(&config, Some(username), None, Some(message.to_string())).await;
+        return render_dashboard(
+            &config,
+            &authority,
+            Some(username),
+            None,
+            Some(message.to_string()),
+        )
+        .await;
     }
 
     let path = config.general.repos_base.join(&username).join(name);
@@ -540,6 +551,7 @@ async fn create_repo(
         warn!("Failed to create repository {}/{}: {e}", username, name);
         return render_dashboard(
             &config,
+            &authority,
             Some(username),
             None,
             Some(format!("Не удалось создать репозиторий: {e}")),
@@ -621,6 +633,7 @@ async fn repo_commits(
     AxumPath((owner, repo)): AxumPath<(String, String)>,
     Query(query): Query<CommitsQuery>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let page = query
         .page
@@ -629,8 +642,10 @@ async fn repo_commits(
         .unwrap_or(1)
         .clamp(1, MAX_HISTORY_PAGE);
     let branch = clean_branch_query(query.branch.as_deref());
+    let authority = request_authority(&headers, &config);
     render_repo_commits(
         &config,
+        &authority,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -645,10 +660,16 @@ async fn repo_view(
     AxumPath((owner, repo)): AxumPath<(String, String)>,
     Query(query): Query<BrowseQuery>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let branch = clean_branch_query(query.branch.as_deref());
+    let authority = request_authority(&headers, &config);
+    let ctx = WebContext {
+        config: &config,
+        authority: &authority,
+    };
     render_repo_view(
-        &config,
+        &ctx,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -663,12 +684,18 @@ async fn repo_commit_view(
     user: Option<AuthUser>,
     AxumPath((owner, repo, rev)): AxumPath<(String, String, String)>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(rev) = parse_commit_rev(&rev) else {
         return render_commit_not_found();
     };
+    let authority = request_authority(&headers, &config);
+    let ctx = WebContext {
+        config: &config,
+        authority: &authority,
+    };
     render_repo_view(
-        &config,
+        &ctx,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -711,13 +738,19 @@ async fn repo_tree(
     AxumPath((owner, repo, path)): AxumPath<(String, String, String)>,
     Query(query): Query<BrowseQuery>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(components) = parse_tree_path(&path) else {
         return render_path_not_found();
     };
     let branch = clean_branch_query(query.branch.as_deref());
+    let authority = request_authority(&headers, &config);
+    let ctx = WebContext {
+        config: &config,
+        authority: &authority,
+    };
     render_repo_view(
-        &config,
+        &ctx,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -732,6 +765,7 @@ async fn repo_commit_tree(
     user: Option<AuthUser>,
     AxumPath((owner, repo, rev, path)): AxumPath<(String, String, String, String)>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(rev) = parse_commit_rev(&rev) else {
         return render_commit_not_found();
@@ -739,8 +773,13 @@ async fn repo_commit_tree(
     let Some(components) = parse_tree_path(&path) else {
         return render_path_not_found();
     };
+    let authority = request_authority(&headers, &config);
+    let ctx = WebContext {
+        config: &config,
+        authority: &authority,
+    };
     render_repo_view(
-        &config,
+        &ctx,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -756,13 +795,19 @@ async fn repo_blob(
     AxumPath((owner, repo, path)): AxumPath<(String, String, String)>,
     Query(query): Query<BrowseQuery>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(components) = parse_tree_path(&path) else {
         return render_path_not_found();
     };
     let branch = clean_branch_query(query.branch.as_deref());
+    let authority = request_authority(&headers, &config);
+    let ctx = WebContext {
+        config: &config,
+        authority: &authority,
+    };
     render_repo_blob(
-        &config,
+        &ctx,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -777,6 +822,7 @@ async fn repo_commit_blob(
     user: Option<AuthUser>,
     AxumPath((owner, repo, rev, path)): AxumPath<(String, String, String, String)>,
     State(config): State<Config>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(rev) = parse_commit_rev(&rev) else {
         return render_commit_not_found();
@@ -784,8 +830,13 @@ async fn repo_commit_blob(
     let Some(components) = parse_tree_path(&path) else {
         return render_path_not_found();
     };
+    let authority = request_authority(&headers, &config);
+    let ctx = WebContext {
+        config: &config,
+        authority: &authority,
+    };
     render_repo_blob(
-        &config,
+        &ctx,
         &owner,
         &repo,
         user.map(|AuthUser(name)| name),
@@ -935,14 +986,78 @@ fn branch_options_for(
     }
 }
 
-fn clone_urls(config: &Config, owner: &str, repo: &str, ssh_user: &str) -> (String, String) {
+fn bracket_ipv6_host(host: &str) -> String {
+    if host.starts_with('[') || !host.contains(':') {
+        host.to_string()
+    } else {
+        format!("[{host}]")
+    }
+}
+
+fn host_without_port(authority: &str) -> String {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest
+            .find(']')
+            .map_or_else(|| format!("[{rest}]"), |end| format!("[{}]", &rest[..end]));
+    }
+    if authority.matches(':').count() > 1 {
+        return format!("[{authority}]");
+    }
+    authority.rsplit_once(':').map_or_else(
+        || authority.to_string(),
+        |(host, port)| {
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
+                host.to_string()
+            } else {
+                authority.to_string()
+            }
+        },
+    )
+}
+
+fn request_authority(headers: &HeaderMap, config: &Config) -> String {
+    if let Some(value) = headers
+        .get("x-forwarded-host")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return value.to_string();
+    }
+    if let Some(value) = headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return value.to_string();
+    }
+    let host = match config.http.host.trim() {
+        "" | "::" | "[::]" | "0.0.0.0" | "*" => "localhost",
+        host => host,
+    };
+    format!("{}:{}", bracket_ipv6_host(host), config.http.port)
+}
+
+struct WebContext<'a> {
+    config: &'a Config,
+    authority: &'a str,
+}
+
+fn clone_urls(
+    config: &Config,
+    authority: &str,
+    owner: &str,
+    repo: &str,
+    ssh_user: &str,
+) -> (String, String) {
     let path = format!("{owner}/{repo}");
+    let ssh_host = host_without_port(authority);
     (
-        format!("http://{}:{}/{path}", config.http.host, config.http.port),
-        format!(
-            "ssh://{ssh_user}@{}:{}/{path}",
-            config.ssh.host, config.ssh.port
-        ),
+        format!("http://{authority}/{path}"),
+        format!("ssh://{ssh_user}@{ssh_host}:{}/{path}", config.ssh.port),
     )
 }
 
@@ -961,7 +1076,7 @@ fn blob_display(content: BlobContent, size_label: &str) -> (Option<String>, Stri
 }
 
 async fn render_repo_view(
-    config: &Config,
+    ctx: &WebContext<'_>,
     owner: &str,
     repo: &str,
     username: Option<String>,
@@ -969,6 +1084,8 @@ async fn render_repo_view(
     rev: Option<&str>,
     branch: Option<&str>,
 ) -> Response {
+    let config = ctx.config;
+    let authority = ctx.authority;
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
         Ok(metadata) => metadata,
         Err(response) => return response,
@@ -1039,7 +1156,7 @@ async fn render_repo_view(
         current_branch.as_deref(),
         default_branch.as_deref(),
     );
-    let (http_url, ssh_url) = clone_urls(config, owner, repo, &ssh_user);
+    let (http_url, ssh_url) = clone_urls(config, authority, owner, repo, &ssh_user);
 
     Html(
         RepoViewTemplate {
@@ -1071,7 +1188,7 @@ async fn render_repo_view(
 }
 
 async fn render_repo_blob(
-    config: &Config,
+    ctx: &WebContext<'_>,
     owner: &str,
     repo: &str,
     username: Option<String>,
@@ -1079,6 +1196,8 @@ async fn render_repo_blob(
     rev: Option<&str>,
     branch: Option<&str>,
 ) -> Response {
+    let config = ctx.config;
+    let authority = ctx.authority;
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
         Ok(metadata) => metadata,
         Err(response) => return response,
@@ -1144,7 +1263,7 @@ async fn render_repo_blob(
         current_branch.as_deref(),
         default_branch.as_deref(),
     );
-    let (http_url, ssh_url) = clone_urls(config, owner, repo, &ssh_user);
+    let (http_url, ssh_url) = clone_urls(config, authority, owner, repo, &ssh_user);
 
     Html(
         BlobTemplate {
@@ -1474,6 +1593,7 @@ fn commit_ref_view(owner: &str, repo: &str, commit: CommitSummary) -> CommitRefV
 
 async fn render_repo_commits(
     config: &Config,
+    authority: &str,
     owner: &str,
     repo: &str,
     username: Option<String>,
@@ -1543,7 +1663,7 @@ async fn render_repo_commits(
         default_branch.as_deref(),
     );
     let files_url = tree_url_at(owner, repo, None, link_branch, &[]);
-    let (http_url, ssh_url) = clone_urls(config, owner, repo, &ssh_user);
+    let (http_url, ssh_url) = clone_urls(config, authority, owner, repo, &ssh_user);
 
     Html(
         CommitsTemplate {
@@ -1880,6 +2000,7 @@ async fn repo_settings(
     AxumPath((owner, repo)): AxumPath<(String, String)>,
     State(config): State<Config>,
     Query(query): Query<SettingsQuery>,
+    headers: HeaderMap,
 ) -> Response {
     if let Err(error) = check_repo_manage_access(&config, &owner, &repo, &username).await {
         return render_access_error(error);
@@ -1902,12 +2023,12 @@ async fn repo_settings(
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
     let default_branch = crate::git::default_branch::name(&repo_path);
     let branches = crate::git::default_branch::local_branches(&repo_path);
-    let path = format!("{owner}/{repo}");
     let ssh_user = if is_private {
         username.as_str()
     } else {
         "public"
     };
+    let authority = request_authority(&headers, &config);
     let now_ts = now_unix();
     let mirror_view = metadata.mirror.as_ref().map(|mirror| MirrorView {
         url: mirror.url.clone(),
@@ -1930,11 +2051,7 @@ async fn repo_settings(
     .await;
     let message = settings_message(query.saved.as_deref());
     let error = query.err.filter(|message| !message.is_empty());
-    let http_url = format!("http://{}:{}/{path}", config.http.host, config.http.port);
-    let ssh_url = format!(
-        "ssh://{ssh_user}@{}:{}/{path}",
-        config.ssh.host, config.ssh.port
-    );
+    let (http_url, ssh_url) = clone_urls(&config, &authority, &owner, &repo, ssh_user);
     let transfer_users: Vec<String> = match User::list_all(&crate::db::get()).await {
         Ok(users) => users
             .into_iter()
@@ -3500,6 +3617,57 @@ mod tests {
             branch_url("/repo/alice/repo/commits?page=2".to_string(), Some("main")),
             "/repo/alice/repo/commits?page=2&branch=main"
         );
+    }
+
+    #[test]
+    fn builds_clone_urls_from_request_host() {
+        let mut config = Config::default();
+        config.http.host = "::".to_string();
+        config.http.port = 10004;
+        config.ssh.port = 10005;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "127.0.0.1:10004".parse().unwrap());
+        let authority = request_authority(&headers, &config);
+        assert_eq!(
+            clone_urls(&config, &authority, "alice", "repo", "public"),
+            (
+                "http://127.0.0.1:10004/alice/repo".to_string(),
+                "ssh://public@127.0.0.1:10005/alice/repo".to_string(),
+            )
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "[2001:db8::1]:10004".parse().unwrap());
+        assert_eq!(
+            clone_urls(
+                &config,
+                &request_authority(&headers, &config),
+                "alice",
+                "repo",
+                "public",
+            ),
+            (
+                "http://[2001:db8::1]:10004/alice/repo".to_string(),
+                "ssh://public@[2001:db8::1]:10005/alice/repo".to_string(),
+            )
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-host",
+            "git.example.com, proxy.internal".parse().unwrap(),
+        );
+        assert_eq!(request_authority(&headers, &config), "git.example.com");
+
+        let headers = HeaderMap::new();
+        assert_eq!(request_authority(&headers, &config), "localhost:10004");
+
+        assert_eq!(host_without_port("git.example.com"), "git.example.com");
+        assert_eq!(host_without_port("example.com:8080"), "example.com");
+        assert_eq!(host_without_port("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(host_without_port("[2001:db8::1]"), "[2001:db8::1]");
+        assert_eq!(host_without_port("[2001:db8::1]:8080"), "[2001:db8::1]");
     }
 
     #[test]
