@@ -27,6 +27,12 @@ use tracing::{error, info, warn};
 /// Глобальная блокировка, чтобы ручная и фоновая синхронизация не пересекались.
 pub(crate) static MIRROR_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// HTTP/2-серверы (в частности GitHub) могут сбрасывать долгий поток при медленном
+/// интернете; HTTP/1.1 стабильно тянет большие паки.
+const MIRROR_HTTP_VERSION_OVERRIDE: &str = "http.version=HTTP/1.1";
+const FETCH_ATTEMPTS: usize = 3;
+const FETCH_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
+
 fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -282,14 +288,60 @@ fn select_refs(
 }
 
 async fn run_fetch(repo_path: PathBuf, mirror: MirrorConfig) -> anyhow::Result<String> {
-    tokio::task::spawn_blocking(move || fetch_blocking(&repo_path, &mirror))
+    tokio::task::spawn_blocking(move || fetch_with_retries(&repo_path, &mirror))
         .await
         .map_err(|e| anyhow::anyhow!("mirror task panicked: {e}"))?
 }
 
+fn open_mirror_repo(repo_path: &Path) -> anyhow::Result<gix::Repository> {
+    gix::open_opts(
+        repo_path,
+        gix::open::Options::default().config_overrides([MIRROR_HTTP_VERSION_OVERRIDE]),
+    )
+    .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", repo_path.display()))
+}
+
+fn is_retryable_fetch_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<gix::Error>()
+            .is_some_and(gix::Error::can_retry_lenient)
+    })
+}
+
+fn retry_fetch(
+    attempts: usize,
+    base_delay: Duration,
+    mut operation: impl FnMut() -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let attempts = attempts.max(1);
+    for attempt in 1..=attempts {
+        match operation() {
+            Ok(summary) => return Ok(summary),
+            Err(error) if attempt < attempts && is_retryable_fetch_error(&error) => {
+                let delay = base_delay.saturating_mul(u32::try_from(attempt).unwrap_or(u32::MAX));
+                warn!(
+                    attempt,
+                    attempts,
+                    delay_seconds = delay.as_secs(),
+                    "Mirror fetch failed with a retryable error, retrying: {error:#}"
+                );
+                std::thread::sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the final attempt always returns")
+}
+
+fn fetch_with_retries(repo_path: &Path, mirror: &MirrorConfig) -> anyhow::Result<String> {
+    retry_fetch(FETCH_ATTEMPTS, FETCH_RETRY_BASE_DELAY, || {
+        fetch_blocking(repo_path, mirror)
+    })
+}
+
 fn fetch_blocking(repo_path: &Path, mirror: &MirrorConfig) -> anyhow::Result<String> {
-    let repo = gix::open(repo_path)
-        .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", repo_path.display()))?;
+    let repo = open_mirror_repo(repo_path)?;
     let url = gix::url::parse(mirror.url.as_str())?;
     let refspecs = fetch_refspecs(mirror);
     let remote = repo
@@ -352,8 +404,7 @@ fn list_upstream_branches_blocking(
     repo_path: &Path,
     mirror: &MirrorConfig,
 ) -> anyhow::Result<Vec<String>> {
-    let repo = gix::open(repo_path)
-        .map_err(|e| anyhow::anyhow!("Cannot open {}: {e}", repo_path.display()))?;
+    let repo = open_mirror_repo(repo_path)?;
     let url = gix::url::parse(mirror.url.as_str())?;
     let remote = repo
         .remote_at(url)?
@@ -647,6 +698,60 @@ mod tests {
             std::fs::read_to_string(dir.path().join("HEAD")).unwrap(),
             "ref: refs/heads/main\n"
         );
+    }
+
+    #[test]
+    fn mirror_fetches_use_http_1_1_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init_bare(dir.path()).unwrap();
+        let repo = open_mirror_repo(dir.path()).unwrap();
+        assert_eq!(
+            repo.config_snapshot()
+                .string("http.version")
+                .map(|value| value.to_string()),
+            Some("HTTP/1.1".to_string())
+        );
+    }
+
+    fn retryable_test_error() -> anyhow::Error {
+        anyhow::Error::new(gix::Error::from_error(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "transient timeout",
+        )))
+    }
+
+    #[test]
+    fn retry_fetch_retries_retryable_errors_until_success() {
+        let mut calls = 0;
+        let result = retry_fetch(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(retryable_test_error())
+            } else {
+                Ok("synced".to_string())
+            }
+        });
+        assert_eq!(result.unwrap(), "synced");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn retry_fetch_stops_after_last_attempt_and_skips_permanent_errors() {
+        let mut calls = 0;
+        let result = retry_fetch(2, Duration::ZERO, || {
+            calls += 1;
+            Err(retryable_test_error())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+
+        let mut permanent_calls = 0;
+        let result = retry_fetch(3, Duration::ZERO, || {
+            permanent_calls += 1;
+            Err(anyhow::anyhow!("permanent error"))
+        });
+        assert!(result.is_err());
+        assert_eq!(permanent_calls, 1);
     }
 
     #[test]
