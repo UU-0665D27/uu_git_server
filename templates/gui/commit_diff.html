@@ -1,0 +1,81 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <a href="{{ history_url }}">История коммитов</a>
+    <span>/</span>
+    <span>Diff</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ owner }}/{{ repo }}</h1>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if is_owner || is_admin %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    <a class="commit-meta" href="{{ commit_url }}" title="Открыть коммит">
+      <code>{{ commit_short_id }}</code>
+      <span class="commit-summary">{{ summary }}</span>
+    </a>
+    <div class="subbar-actions">
+      <a class="btn btn-sm" href="{{ commit_url }}">Файлы коммита</a>
+      <a class="btn btn-sm" href="{{ history_url }}">История</a>
+    </div>
+  </div>
+
+  <div class="commit-diff-card">
+    <div class="commit-diff-meta">
+      {{ author }} · {{ date_label }}
+      {% if is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
+      {% if let Some(sig) = signature %}
+        <span class="badge commit-signature{% if sig.is_valid %} badge-valid{% else if sig.is_unknown %} badge-unknown{% else %} badge-invalid{% endif %}" title="{{ sig.detail }}">{{ sig.label }}</span>
+      {% endif %}
+    </div>
+    <pre class="commit-diff-message">{{ message }}</pre>
+  </div>
+
+  {% if let Some(note) = note %}
+    <div class="diff-notice">{{ note }}</div>
+  {% endif %}
+
+  {% include "gui/diff_changes.html" %}
+</div>
+{% endblock %}

@@ -5,9 +5,11 @@ use std::fmt::Write as _;
 use uu_git_server::gpg::GpgKeyInfo;
 use uu_git_server::web::gui::templates::{
     AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView, Breadcrumb,
-    CommitEntryView, CommitSignatureView, CommitsTemplate, DashboardTemplate, ErrorTemplate,
-    FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500,
-    RepoEntry, RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
+    CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView, CommitsTemplate,
+    CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView, DiffSummaryView,
+    ErrorTemplate, FileDiffView, FileEntryView, LanguageView, LoginTemplate, MirrorView,
+    RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+    UpstreamBranchView, UserSettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -194,6 +196,7 @@ fuzz_target!(|data: &[u8]| {
         head_summary: Some(raw.clone()),
         head_commit_url: raw.clone(),
         history_url: raw.clone(),
+        commit_diff_url: Some(raw.clone()),
         at_commit: true,
         breadcrumbs: vec![Breadcrumb {
             name: raw.clone(),
@@ -240,6 +243,7 @@ fuzz_target!(|data: &[u8]| {
         head_summary: Some(raw.clone()),
         head_commit_url: raw.clone(),
         history_url: raw.clone(),
+        commit_diff_url: Some(raw.clone()),
         at_commit: true,
         breadcrumbs: vec![Breadcrumb {
             name: raw.clone(),
@@ -273,6 +277,7 @@ fuzz_target!(|data: &[u8]| {
         }],
         files_url: raw.clone(),
         commits: vec![CommitEntryView {
+            id: raw.clone(),
             short_id: raw.clone(),
             summary: raw.clone(),
             full_message: Some(raw.clone()),
@@ -280,6 +285,7 @@ fuzz_target!(|data: &[u8]| {
             date_label: raw.clone(),
             is_merge: true,
             url: raw.clone(),
+            diff_url: raw.clone(),
             signature: Some(CommitSignatureView {
                 is_valid: true,
                 is_unknown: false,
@@ -295,6 +301,89 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&commits, &raw, &escaped, "commits page");
+
+    // Diff коммита и сравнение коммитов: пути, заголовки хунков, строки diff.
+    let diff_summary = DiffSummaryView {
+        files: vec![FileDiffView {
+            anchor: raw.clone(),
+            path: raw.clone(),
+            old_path: Some(raw.clone()),
+            kind_class: raw.clone(),
+            kind_label: raw.clone(),
+            additions: 1,
+            deletions: 1,
+            has_stats: true,
+            hunks: vec![DiffHunkView {
+                header: raw.clone(),
+                lines: vec![DiffLineView {
+                    kind_class: raw.clone(),
+                    sign: raw.clone(),
+                    old_line: raw.clone(),
+                    new_line: raw.clone(),
+                    text: raw.clone(),
+                }],
+            }],
+            notice: Some(raw.clone()),
+        }],
+        total_files: 1,
+        additions: 1,
+        deletions: 1,
+        truncated: true,
+    };
+    let commit_diff = CommitDiffTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: false,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: false,
+        commit_id: raw.clone(),
+        commit_short_id: raw.clone(),
+        summary: raw.clone(),
+        message: raw.clone(),
+        author: raw.clone(),
+        date_label: raw.clone(),
+        is_merge: true,
+        signature: Some(CommitSignatureView {
+            is_valid: false,
+            is_unknown: true,
+            label: raw.clone(),
+            detail: raw.clone(),
+        }),
+        commit_url: raw.clone(),
+        history_url: raw.clone(),
+        note: Some(raw.clone()),
+        changes: diff_summary.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&commit_diff, &raw, &escaped, "commit diff page");
+
+    let commit_ref = || CommitRefView {
+        id: raw.clone(),
+        short_id: raw.clone(),
+        summary: raw.clone(),
+        author: raw.clone(),
+        date_label: raw.clone(),
+        url: raw.clone(),
+        diff_url: raw.clone(),
+    };
+    let compare = CompareTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: false,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        base: commit_ref(),
+        head: commit_ref(),
+        history_url: raw.clone(),
+        files_url: raw.clone(),
+        changes: diff_summary,
+    }
+    .render_or_500();
+    assert_escaped(&compare, &raw, &escaped, "compare page");
 
     // Админка: логины, SSH/GPG-ключи, пути репозиториев, URL и ошибки зеркал.
     let gpg_key = GpgKeyInfo {

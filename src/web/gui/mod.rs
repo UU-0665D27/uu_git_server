@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod repos;
 pub mod session_store;
 pub mod templates;
@@ -18,16 +19,19 @@ use crate::{
         session_store::MongoSessionStore,
         templates::{
             AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
-            Breadcrumb, CommitEntryView, CommitSignatureView, CommitsTemplate, DashboardTemplate,
-            ErrorTemplate, FileEntryView, LanguageView, LoginTemplate, MirrorView,
-            RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
-            UpstreamBranchView, UserSettingsTemplate, format_updated_label,
+            Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView,
+            CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView,
+            DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, LanguageView,
+            LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
+            SettingsTemplate, UpstreamBranchView, UserSettingsTemplate, format_updated_label,
         },
     },
 };
 use axum::{
     Form, Json, Router,
-    extract::{FromRequestParts, OptionalFromRequestParts, Path as AxumPath, Query, State},
+    extract::{
+        FromRequestParts, OptionalFromRequestParts, Path as AxumPath, Query, RawQuery, State,
+    },
     http::{StatusCode, request::Parts},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -63,6 +67,11 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/repo/{owner}/{repo}", get(repo_view))
         .route("/repo/{owner}/{repo}/commits", get(repo_commits))
         .route("/repo/{owner}/{repo}/commit/{rev}", get(repo_commit_view))
+        .route(
+            "/repo/{owner}/{repo}/commit/{rev}/diff",
+            get(repo_commit_diff),
+        )
+        .route("/repo/{owner}/{repo}/compare", get(repo_compare))
         .route(
             "/repo/{owner}/{repo}/commit/{rev}/tree/{*path}",
             get(repo_commit_tree),
@@ -574,6 +583,39 @@ fn clean_branch_query(branch: Option<&str>) -> Option<&str> {
     branch.map(str::trim).filter(|value| !value.is_empty())
 }
 
+struct CompareSelection {
+    from: Option<String>,
+    to: Option<String>,
+    commits: Vec<String>,
+}
+
+fn decode_query_component(value: &str) -> String {
+    let plus_decoded = value.replace('+', " ");
+    percent_encoding::percent_decode_str(&plus_decoded)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn parse_compare_selection(raw: Option<&str>) -> CompareSelection {
+    let mut from = None;
+    let mut to = None;
+    let mut commits = Vec::new();
+    if let Some(raw) = raw {
+        for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_query_component(key);
+            let value = decode_query_component(value);
+            match key.as_str() {
+                "from" => from = Some(value),
+                "to" => to = Some(value),
+                "commit" => commits.push(value),
+                _ => {}
+            }
+        }
+    }
+    CompareSelection { from, to, commits }
+}
+
 async fn repo_commits(
     user: Option<AuthUser>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
@@ -633,6 +675,33 @@ async fn repo_commit_view(
         Vec::new(),
         Some(rev),
         None,
+    )
+    .await
+}
+
+async fn repo_commit_diff(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo, rev)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let Some(rev) = parse_commit_rev(&rev) else {
+        return render_commit_not_found();
+    };
+    render_commit_diff(&config, &owner, &repo, user.map(|AuthUser(name)| name), rev).await
+}
+
+async fn repo_compare(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    RawQuery(raw_query): RawQuery,
+    State(config): State<Config>,
+) -> Response {
+    render_repo_compare(
+        &config,
+        &owner,
+        &repo,
+        user.map(|AuthUser(name)| name),
+        raw_query.as_deref(),
     )
     .await
 }
@@ -765,6 +834,19 @@ struct CommitNavigation {
     head_commit_url: String,
     head_short_id: Option<String>,
     head_summary: Option<String>,
+}
+
+fn commit_diff_url_for(
+    owner: &str,
+    repo: &str,
+    at_commit: bool,
+    link_rev: Option<&str>,
+) -> Option<String> {
+    if at_commit {
+        link_rev.map(|id| format!("/repo/{owner}/{repo}/commit/{id}/diff"))
+    } else {
+        None
+    }
 }
 
 fn commit_navigation(
@@ -932,6 +1014,7 @@ async fn render_repo_view(
         head_short_id,
         head_summary,
     } = commit_navigation(owner, repo, view.head.as_ref(), rev);
+    let commit_diff_url = commit_diff_url_for(owner, repo, at_commit, link_rev.as_deref());
     let link_rev = link_rev.as_deref();
     let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
     let empty = view.head.is_none();
@@ -973,6 +1056,7 @@ async fn render_repo_view(
             head_summary,
             head_commit_url,
             history_url,
+            commit_diff_url,
             at_commit,
             breadcrumbs,
             parent_url,
@@ -1030,6 +1114,7 @@ async fn render_repo_blob(
         head_short_id,
         head_summary,
     } = commit_navigation(owner, repo, view.head.as_ref(), rev);
+    let commit_diff_url = commit_diff_url_for(owner, repo, at_commit, link_rev.as_deref());
     let link_rev = link_rev.as_deref();
     let RepoPageChrome {
         is_owner,
@@ -1076,6 +1161,7 @@ async fn render_repo_blob(
             head_summary,
             head_commit_url,
             history_url,
+            commit_diff_url,
             at_commit,
             breadcrumbs,
             file_name,
@@ -1286,15 +1372,103 @@ fn commit_entry_view(
         .as_ref()
         .map(|signature| commit_signature_view(keyring.verify(signature)));
     let full_message = commit.message.contains('\n').then_some(commit.message);
+    let id = commit.id;
+    let url = format!("/repo/{owner}/{repo}/commit/{id}");
+    let diff_url = format!("/repo/{owner}/{repo}/commit/{id}/diff");
     CommitEntryView {
+        id,
         short_id: commit.short_id,
         summary,
         full_message,
         author: commit.author,
         date_label: commit.date_label,
         is_merge: commit.is_merge,
-        url: format!("/repo/{owner}/{repo}/commit/{}", commit.id),
+        url,
+        diff_url,
         signature,
+    }
+}
+
+async fn load_keyring(needs_verification: bool) -> KeyRing {
+    if !needs_verification {
+        return KeyRing::default();
+    }
+    match User::list_all(&crate::db::get()).await {
+        Ok(users) => KeyRing::from_users(&users),
+        Err(e) => {
+            warn!("Failed to load GPG keys for commit signature verification: {e}");
+            KeyRing::default()
+        }
+    }
+}
+
+fn diff_summary_view(changes: crate::web::gui::diff::DiffChanges) -> DiffSummaryView {
+    let files = changes
+        .files
+        .into_iter()
+        .enumerate()
+        .map(|(index, file)| FileDiffView {
+            anchor: format!("diff-file-{index}"),
+            path: file.path,
+            old_path: file.old_path,
+            kind_class: file.kind.class().to_string(),
+            kind_label: file.kind.label().to_string(),
+            additions: file.additions,
+            deletions: file.deletions,
+            has_stats: file.has_stats,
+            hunks: file
+                .hunks
+                .into_iter()
+                .map(|hunk| DiffHunkView {
+                    header: hunk.header,
+                    lines: hunk
+                        .lines
+                        .into_iter()
+                        .map(|line| DiffLineView {
+                            kind_class: line.kind.class().to_string(),
+                            sign: line.kind.sign().to_string(),
+                            old_line: line
+                                .old_line
+                                .map_or_else(String::new, |number| number.to_string()),
+                            new_line: line
+                                .new_line
+                                .map_or_else(String::new, |number| number.to_string()),
+                            text: line.text,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            notice: file.notice,
+        })
+        .collect();
+    DiffSummaryView {
+        files,
+        total_files: changes.total_files,
+        additions: changes.additions,
+        deletions: changes.deletions,
+        truncated: changes.truncated,
+    }
+}
+
+fn commit_display_summary(summary: &str) -> String {
+    if summary.is_empty() {
+        "(без сообщения)".to_string()
+    } else {
+        summary.to_string()
+    }
+}
+
+fn commit_ref_view(owner: &str, repo: &str, commit: CommitSummary) -> CommitRefView {
+    let url = format!("/repo/{owner}/{repo}/commit/{}", commit.id);
+    let diff_url = format!("/repo/{owner}/{repo}/commit/{}/diff", commit.id);
+    CommitRefView {
+        id: commit.id,
+        short_id: commit.short_id,
+        summary: commit_display_summary(&commit.summary),
+        author: commit.author,
+        date_label: commit.date_label,
+        url,
+        diff_url,
     }
 }
 
@@ -1342,17 +1516,8 @@ async fn render_repo_commits(
     let current_branch = view.branch;
     let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
     let empty = current_branch.is_none();
-    let keyring = if view.commits.iter().any(|commit| commit.signature.is_some()) {
-        match User::list_all(&crate::db::get()).await {
-            Ok(users) => KeyRing::from_users(&users),
-            Err(e) => {
-                warn!("Failed to load GPG keys for commit signature verification: {e}");
-                KeyRing::default()
-            }
-        }
-    } else {
-        KeyRing::default()
-    };
+    let needs_keyring = view.commits.iter().any(|commit| commit.signature.is_some());
+    let keyring = load_keyring(needs_keyring).await;
     let commits = view
         .commits
         .into_iter()
@@ -1398,6 +1563,177 @@ async fn render_repo_commits(
             next_url,
             http_url,
             ssh_url,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+fn render_compare_selection_error() -> Response {
+    render_error_page(
+        StatusCode::BAD_REQUEST,
+        "Сравнение коммитов",
+        "Выберите ровно два коммита для сравнения",
+    )
+}
+
+fn compare_diff_error(owner: &str, repo: &str, error: TreeError) -> Response {
+    match error {
+        TreeError::Other(message) => {
+            warn!("Failed to compare commits for {owner}/{repo}: {message}");
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось построить diff",
+            )
+        }
+        _ => render_commit_not_found(),
+    }
+}
+
+async fn render_commit_diff(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: Option<String>,
+    rev: &str,
+) -> Response {
+    let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+
+    let repo_path = config.general.repos_base.join(owner).join(repo);
+    let diff = match crate::web::gui::diff::commit_diff(&repo_path, rev) {
+        Ok(diff) => diff,
+        Err(TreeError::Other(message)) => {
+            warn!("Failed to build diff for {owner}/{repo} @ {rev}: {message}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось построить diff коммита",
+            );
+        }
+        Err(_) => return render_commit_not_found(),
+    };
+
+    let RepoPageChrome {
+        is_owner,
+        admin,
+        is_private,
+        ..
+    } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
+    let keyring = load_keyring(diff.commit.signature.is_some()).await;
+    let signature = diff
+        .commit
+        .signature
+        .as_ref()
+        .map(|signature| commit_signature_view(keyring.verify(signature)));
+    let summary = commit_display_summary(&diff.commit.summary);
+    let message = if diff.commit.message.is_empty() {
+        "(без сообщения)".to_string()
+    } else {
+        diff.commit.message
+    };
+    let commit_id = diff.commit.id;
+    let commit_short_id = diff.commit.short_id;
+    let author = diff.commit.author;
+    let date_label = diff.commit.date_label;
+    let is_merge = diff.commit.is_merge;
+    let commit_url = format!("/repo/{owner}/{repo}/commit/{commit_id}");
+    let history_url = history_branch_url(owner, repo, None);
+
+    Html(
+        CommitDiffTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: admin,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            is_private,
+            is_owner,
+            commit_id,
+            commit_short_id,
+            summary,
+            message,
+            author,
+            date_label,
+            is_merge,
+            signature,
+            commit_url,
+            history_url,
+            note: diff.note,
+            changes: diff_summary_view(diff.changes),
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+async fn render_repo_compare(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: Option<String>,
+    raw_query: Option<&str>,
+) -> Response {
+    let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+
+    let selection = parse_compare_selection(raw_query);
+    let repo_path = config.general.repos_base.join(owner).join(repo);
+    let (from_rev, to_rev) = if selection.from.is_some() || selection.to.is_some() {
+        let (Some(from), Some(to)) = (selection.from.as_deref(), selection.to.as_deref()) else {
+            return render_compare_selection_error();
+        };
+        let (Some(from), Some(to)) = (parse_commit_rev(from), parse_commit_rev(to)) else {
+            return render_commit_not_found();
+        };
+        (from.to_string(), to.to_string())
+    } else if selection.commits.len() == 2 {
+        let (Some(first), Some(second)) = (
+            parse_commit_rev(&selection.commits[0]),
+            parse_commit_rev(&selection.commits[1]),
+        ) else {
+            return render_commit_not_found();
+        };
+        match crate::web::gui::diff::order_commits(&repo_path, first, second) {
+            Ok(pair) => pair,
+            Err(error) => return compare_diff_error(owner, repo, error),
+        }
+    } else {
+        return render_compare_selection_error();
+    };
+
+    let diff = match crate::web::gui::diff::compare_diff(&repo_path, &from_rev, &to_rev) {
+        Ok(diff) => diff,
+        Err(error) => return compare_diff_error(owner, repo, error),
+    };
+    let RepoPageChrome {
+        is_owner,
+        admin,
+        is_private,
+        ..
+    } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
+    let history_url = history_branch_url(owner, repo, None);
+    let files_url = tree_url_at(owner, repo, None, None, &[]);
+
+    Html(
+        CompareTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: admin,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            is_private,
+            is_owner,
+            base: commit_ref_view(owner, repo, diff.base),
+            head: commit_ref_view(owner, repo, diff.head),
+            history_url,
+            files_url,
+            changes: diff_summary_view(diff.changes),
         }
         .render_or_500(),
     )
@@ -3164,6 +3500,28 @@ mod tests {
             branch_url("/repo/alice/repo/commits?page=2".to_string(), Some("main")),
             "/repo/alice/repo/commits?page=2&branch=main"
         );
+    }
+
+    #[test]
+    fn parses_compare_selection_from_query() {
+        let selection = parse_compare_selection(Some("commit=abc1234&commit=def5678"));
+        assert_eq!(selection.commits, vec!["abc1234", "def5678"]);
+        assert!(selection.from.is_none());
+        assert!(selection.to.is_none());
+
+        let selection = parse_compare_selection(Some("from=abc1234&to=def5678&x=1"));
+        assert_eq!(selection.from.as_deref(), Some("abc1234"));
+        assert_eq!(selection.to.as_deref(), Some("def5678"));
+        assert_eq!(selection.commits.len(), 0);
+
+        let selection = parse_compare_selection(Some("from=abc%31&commit=a+b"));
+        assert_eq!(selection.from.as_deref(), Some("abc1"));
+        assert_eq!(selection.commits, vec!["a b"]);
+
+        let selection = parse_compare_selection(None);
+        assert!(selection.from.is_none());
+        assert!(selection.to.is_none());
+        assert_eq!(selection.commits.len(), 0);
     }
 
     #[test]

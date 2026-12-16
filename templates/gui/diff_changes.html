@@ -1,0 +1,67 @@
+{% if changes.files.is_empty() %}
+  <div class="empty-state">Изменений нет.</div>
+{% else %}
+  <div class="diff-summary">
+    <span class="badge">Файлов: {{ changes.total_files }}</span>
+    <span class="diff-stat-add">+{{ changes.additions }}</span>
+    <span class="diff-stat-del">−{{ changes.deletions }}</span>
+  </div>
+  {% if changes.truncated %}
+    <div class="diff-notice">Показаны первые {{ changes.files.len() }} файлов из {{ changes.total_files }}.</div>
+  {% endif %}
+  {% if changes.files.len() > 1 %}
+    <div class="diff-file-index">
+      {% for file in changes.files %}
+        <a class="diff-file-index-link" href="#{{ file.anchor }}">
+          <span class="diff-kind diff-kind-{{ file.kind_class }}">{{ file.kind_label }}</span>
+          <span>{{ file.path }}</span>
+          {% if file.has_stats %}
+            <span class="diff-stat">
+              <span class="diff-stat-add">+{{ file.additions }}</span>
+              <span class="diff-stat-del">−{{ file.deletions }}</span>
+            </span>
+          {% endif %}
+        </a>
+      {% endfor %}
+    </div>
+  {% endif %}
+  <div class="diff-files">
+    {% for file in changes.files %}
+      <section class="diff-file" id="{{ file.anchor }}">
+        <div class="diff-file-head">
+          <span class="diff-kind diff-kind-{{ file.kind_class }}">{{ file.kind_label }}</span>
+          <span class="diff-path">{{ file.path }}</span>
+          {% if let Some(old_path) = file.old_path %}
+            <span class="diff-old-path">← {{ old_path }}</span>
+          {% endif %}
+          {% if file.has_stats %}
+            <span class="diff-stat">
+              <span class="diff-stat-add">+{{ file.additions }}</span>
+              <span class="diff-stat-del">−{{ file.deletions }}</span>
+            </span>
+          {% endif %}
+        </div>
+        {% if let Some(notice) = file.notice %}
+          <div class="diff-notice">{{ notice }}</div>
+        {% endif %}
+        {% if !file.hunks.is_empty() %}
+          <div class="diff-body">
+            {% for hunk in file.hunks %}
+              <div class="diff-hunk">
+                <div class="diff-hunk-header">{{ hunk.header }}</div>
+                {% for line in hunk.lines %}
+                  <div class="diff-line diff-line-{{ line.kind_class }}">
+                    <span class="diff-lineno">{{ line.old_line }}</span>
+                    <span class="diff-lineno">{{ line.new_line }}</span>
+                    <span class="diff-sign">{{ line.sign }}</span>
+                    <span class="diff-text">{{ line.text }}</span>
+                  </div>
+                {% endfor %}
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </section>
+    {% endfor %}
+  </div>
+{% endif %}

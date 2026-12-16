@@ -426,7 +426,7 @@ pub struct HistoryView {
     pub has_next: bool,
 }
 
-fn git_error(error: impl std::fmt::Display) -> TreeError {
+pub(crate) fn git_error(error: impl std::fmt::Display) -> TreeError {
     TreeError::Other(error.to_string())
 }
 
@@ -655,6 +655,43 @@ fn format_commit_date(time: gix::date::Time) -> String {
     time.format_or_unix(gix::date::time::format::ISO8601)
 }
 
+/// Собирает краткие данные коммита для истории и diff-страниц.
+pub(crate) fn commit_summary(commit: &gix::Commit<'_>) -> Result<CommitSummary, TreeError> {
+    let author = commit.author().ok();
+    let author_name = author
+        .map(|signature| signature.name.to_str_lossy().trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "неизвестно".to_string());
+    let id = commit.id.to_string();
+    let short_id = id.chars().take(7).collect();
+    let raw_message = commit.message_raw_sloppy();
+    let message = raw_message.to_str_lossy().trim_end().to_string();
+    let summary = raw_message
+        .lines()
+        .next()
+        .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
+    let date_label = commit
+        .time()
+        .map_or_else(|_| String::new(), format_commit_date);
+    let signature = commit
+        .signature()
+        .map_err(git_error)?
+        .map(|(armor, signed_data)| CommitSignature {
+            armor: armor.to_str_lossy().into_owned(),
+            signed_data: signed_data.to_bstring().into(),
+        });
+    Ok(CommitSummary {
+        id,
+        short_id,
+        summary,
+        message,
+        author: author_name,
+        date_label,
+        is_merge: commit.parent_ids().count() > 1,
+        signature,
+    })
+}
+
 /// Читает страницу истории коммитов выбранной ветки (от новых к старым).
 ///
 /// `branch` — короткое имя ветки или `None` для ветки по умолчанию.
@@ -713,38 +750,7 @@ pub fn history_view(
             break;
         }
         let commit = info.object().map_err(git_error)?;
-        let author = commit.author().ok();
-        let author_name = author
-            .map(|signature| signature.name.to_str_lossy().trim().to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "неизвестно".to_string());
-        let short_id = commit.id.to_string().chars().take(7).collect();
-        let raw_message = commit.message_raw_sloppy();
-        let message = raw_message.to_str_lossy().trim_end().to_string();
-        let summary = raw_message
-            .lines()
-            .next()
-            .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
-        let date_label = commit
-            .time()
-            .map_or_else(|_| String::new(), format_commit_date);
-        let signature = commit
-            .signature()
-            .map_err(git_error)?
-            .map(|(armor, signed_data)| CommitSignature {
-                armor: armor.to_str_lossy().into_owned(),
-                signed_data: signed_data.to_bstring().into(),
-            });
-        commits.push(CommitSummary {
-            id: commit.id.to_string(),
-            short_id,
-            summary,
-            message,
-            author: author_name,
-            date_label,
-            is_merge: commit.parent_ids().count() > 1,
-            signature,
-        });
+        commits.push(commit_summary(&commit)?);
     }
 
     Ok(HistoryView {

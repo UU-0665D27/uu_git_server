@@ -78,6 +78,9 @@
       </a>
     {% endif %}
     <div class="subbar-actions">
+      {% if let Some(diff_url) = commit_diff_url %}
+        <a class="btn btn-sm" href="{{ diff_url }}">Diff</a>
+      {% endif %}
       {% if at_commit %}
         <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}">Файлы по умолчанию</a>
       {% endif %}

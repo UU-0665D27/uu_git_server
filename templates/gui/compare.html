@@ -1,0 +1,82 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <span>Сравнение коммитов</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ owner }}/{{ repo }}</h1>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if is_owner || is_admin %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    <div class="subbar-actions">
+      <a class="btn btn-sm" href="{{ files_url }}">Файлы</a>
+      <a class="btn btn-sm" href="{{ history_url }}">История</a>
+    </div>
+  </div>
+
+  <div class="compare-card">
+    <div class="compare-side">
+      <div class="compare-label">Было</div>
+      <a class="commit-meta" href="{{ base.url }}" title="Открыть коммит">
+        <code>{{ base.short_id }}</code>
+        <span class="commit-summary">{{ base.summary }}</span>
+      </a>
+      <div class="compare-sub">{{ base.author }} · {{ base.date_label }}</div>
+      <a class="compare-diff-link" href="{{ base.diff_url }}">Diff коммита</a>
+    </div>
+    <div class="compare-arrow" aria-hidden="true">→</div>
+    <div class="compare-side">
+      <div class="compare-label">Стало</div>
+      <a class="commit-meta" href="{{ head.url }}" title="Открыть коммит">
+        <code>{{ head.short_id }}</code>
+        <span class="commit-summary">{{ head.summary }}</span>
+      </a>
+      <div class="compare-sub">{{ head.author }} · {{ head.date_label }}</div>
+      <a class="compare-diff-link" href="{{ head.diff_url }}">Diff коммита</a>
+    </div>
+  </div>
+
+  {% include "gui/diff_changes.html" %}
+</div>
+{% endblock %}

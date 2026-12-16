@@ -75,33 +75,47 @@
   {% elif commits.is_empty() %}
     <div class="empty-state">На этой странице нет коммитов.</div>
   {% else %}
-    <div class="commit-list">
-      {% for c in commits %}
-        <div class="commit-item">
-          <div class="commit-row">
-            <a class="commit-main" href="{{ c.url }}">
-              <span class="commit-title">
-                {{ c.summary }}
-                {% if c.is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
+    <form class="commit-compare-form" method="get" action="/repo/{{ owner }}/{{ repo }}/compare">
+      <div class="commit-compare-bar">
+        <span class="commit-compare-hint">Отметьте два коммита, чтобы сравнить их.</span>
+        <button type="submit" class="btn btn-sm">Сравнить выбранные</button>
+      </div>
+      <div class="commit-list">
+        {% for c in commits %}
+          <div class="commit-item">
+            <div class="commit-row">
+              <input class="commit-select" type="checkbox" name="commit" value="{{ c.id }}" aria-label="Выбрать коммит {{ c.short_id }} для сравнения">
+              <a class="commit-main" href="{{ c.url }}">
+                <span class="commit-title">
+                  {{ c.summary }}
+                  {% if c.is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
+                </span>
+                <span class="commit-sub">
+                  {{ c.author }} · {{ c.date_label }}
+                  {% if let Some(sig) = c.signature %}
+                    <span class="badge commit-signature{% if sig.is_valid %} badge-valid{% else if sig.is_unknown %} badge-unknown{% else %} badge-invalid{% endif %}" title="{{ sig.detail }}">{{ sig.label }}</span>
+                  {% endif %}
+                </span>
+              </a>
+              <span class="commit-row-actions">
+                <a class="commit-hash" href="{{ c.url }}">{{ c.short_id }}</a>
+                <a class="commit-diff-link" href="{{ c.diff_url }}">Diff</a>
               </span>
-              <span class="commit-sub">
-                {{ c.author }} · {{ c.date_label }}
-                {% if let Some(sig) = c.signature %}
-                  <span class="badge commit-signature{% if sig.is_valid %} badge-valid{% else if sig.is_unknown %} badge-unknown{% else %} badge-invalid{% endif %}" title="{{ sig.detail }}">{{ sig.label }}</span>
-                {% endif %}
-              </span>
-            </a>
-            <a class="commit-hash" href="{{ c.url }}">{{ c.short_id }}</a>
+            </div>
+            {% if let Some(full) = c.full_message %}
+              <details class="commit-message">
+                <summary>Показать весь текст</summary>
+                <pre class="commit-message-text">{{ full }}</pre>
+              </details>
+            {% endif %}
           </div>
-          {% if let Some(full) = c.full_message %}
-            <details class="commit-message">
-              <summary>Показать весь текст</summary>
-              <pre class="commit-message-text">{{ full }}</pre>
-            </details>
-          {% endif %}
-        </div>
-      {% endfor %}
-    </div>
+        {% endfor %}
+      </div>
+      <div class="commit-compare-bar commit-compare-bar-bottom">
+        <span class="commit-compare-hint">Отметьте два коммита, чтобы сравнить их.</span>
+        <button type="submit" class="btn btn-sm">Сравнить выбранные</button>
+      </div>
+    </form>
 
     {% if prev_url.is_some() || next_url.is_some() %}
       <div class="commit-pager">

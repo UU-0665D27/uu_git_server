@@ -94,6 +94,8 @@ pub struct RepoViewTemplate {
     pub head_summary: Option<String>,
     pub head_commit_url: String,
     pub history_url: String,
+    /// Ссылка на diff текущего коммита, когда открыт просмотр коммита.
+    pub commit_diff_url: Option<String>,
     pub at_commit: bool,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub parent_url: Option<String>,
@@ -121,6 +123,8 @@ pub struct BlobTemplate {
     pub head_summary: Option<String>,
     pub head_commit_url: String,
     pub history_url: String,
+    /// Ссылка на diff текущего коммита, когда открыт просмотр коммита.
+    pub commit_diff_url: Option<String>,
     pub at_commit: bool,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub file_name: String,
@@ -144,6 +148,8 @@ pub struct CommitSignatureView {
 /// Коммит в списке истории.
 #[derive(Clone)]
 pub struct CommitEntryView {
+    /// Полный SHA коммита для чекбокса сравнения.
+    pub id: String,
     pub short_id: String,
     pub summary: String,
     /// Дополнительный текст сообщения, который не помещается в строку-заголовок.
@@ -152,6 +158,7 @@ pub struct CommitEntryView {
     pub date_label: String,
     pub is_merge: bool,
     pub url: String,
+    pub diff_url: String,
     pub signature: Option<CommitSignatureView>,
 }
 
@@ -175,6 +182,105 @@ pub struct CommitsTemplate {
     pub next_url: Option<String>,
     pub http_url: String,
     pub ssh_url: String,
+}
+
+/// Строка unified diff в представлении файла.
+#[derive(Clone)]
+pub struct DiffLineView {
+    pub kind_class: String,
+    pub sign: String,
+    pub old_line: String,
+    pub new_line: String,
+    pub text: String,
+}
+
+/// Хунк unified diff.
+#[derive(Clone)]
+pub struct DiffHunkView {
+    pub header: String,
+    pub lines: Vec<DiffLineView>,
+}
+
+/// Изменённый файл в diff-представлении.
+#[derive(Clone)]
+pub struct FileDiffView {
+    pub anchor: String,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub kind_class: String,
+    pub kind_label: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub has_stats: bool,
+    pub hunks: Vec<DiffHunkView>,
+    pub notice: Option<String>,
+}
+
+/// Сводка изменений для страниц diff и сравнения коммитов.
+#[derive(Clone)]
+pub struct DiffSummaryView {
+    pub files: Vec<FileDiffView>,
+    pub total_files: usize,
+    pub additions: u32,
+    pub deletions: u32,
+    pub truncated: bool,
+}
+
+/// Краткая ссылка на коммит на странице сравнения.
+#[derive(Clone)]
+pub struct CommitRefView {
+    pub id: String,
+    pub short_id: String,
+    pub summary: String,
+    pub author: String,
+    pub date_label: String,
+    pub url: String,
+    pub diff_url: String,
+}
+
+/// Страница diff одного коммита.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/commit_diff.html")]
+pub struct CommitDiffTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub commit_id: String,
+    pub commit_short_id: String,
+    pub summary: String,
+    pub message: String,
+    pub author: String,
+    pub date_label: String,
+    pub is_merge: bool,
+    pub signature: Option<CommitSignatureView>,
+    pub commit_url: String,
+    pub history_url: String,
+    pub note: Option<String>,
+    pub changes: DiffSummaryView,
+}
+
+/// Страница сравнения двух выбранных коммитов.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/compare.html")]
+pub struct CompareTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub base: CommitRefView,
+    pub head: CommitRefView,
+    pub history_url: String,
+    pub files_url: String,
+    pub changes: DiffSummaryView,
 }
 
 /// Ветка, увиденная на upstream-сервере.
@@ -442,6 +548,7 @@ mod tests {
             head_summary: Some(payload.to_string()),
             head_commit_url: payload.to_string(),
             history_url: payload.to_string(),
+            commit_diff_url: Some(payload.to_string()),
             at_commit: true,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -488,6 +595,7 @@ mod tests {
             head_summary: Some(payload.to_string()),
             head_commit_url: payload.to_string(),
             history_url: payload.to_string(),
+            commit_diff_url: Some(payload.to_string()),
             at_commit: true,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -581,6 +689,7 @@ mod tests {
             head_summary: None,
             head_commit_url: String::new(),
             history_url: payload.to_string(),
+            commit_diff_url: None,
             at_commit: false,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -616,6 +725,7 @@ mod tests {
             head_summary: None,
             head_commit_url: String::new(),
             history_url: payload.to_string(),
+            commit_diff_url: None,
             at_commit: false,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
@@ -654,6 +764,7 @@ mod tests {
             }],
             files_url: payload.to_string(),
             commits: vec![CommitEntryView {
+                id: payload.to_string(),
                 short_id: payload.to_string(),
                 summary: payload.to_string(),
                 full_message: Some(payload.to_string()),
@@ -661,6 +772,7 @@ mod tests {
                 date_label: payload.to_string(),
                 is_merge: true,
                 url: payload.to_string(),
+                diff_url: payload.to_string(),
                 signature: Some(CommitSignatureView {
                     is_valid: false,
                     is_unknown: true,
@@ -681,6 +793,109 @@ mod tests {
         assert!(commits.contains("История коммитов"));
         assert!(commits.contains("<details"));
         assert!(commits.contains("<summary"));
+        assert!(commits.contains("name=\"commit\""));
+        assert!(commits.contains("/compare"));
+    }
+
+    fn sample_diff_summary(payload: &str) -> DiffSummaryView {
+        DiffSummaryView {
+            files: vec![FileDiffView {
+                anchor: "diff-file-0".to_string(),
+                path: payload.to_string(),
+                old_path: Some(payload.to_string()),
+                kind_class: "modified".to_string(),
+                kind_label: payload.to_string(),
+                additions: 2,
+                deletions: 1,
+                has_stats: true,
+                hunks: vec![DiffHunkView {
+                    header: payload.to_string(),
+                    lines: vec![DiffLineView {
+                        kind_class: "add".to_string(),
+                        sign: "+".to_string(),
+                        old_line: String::new(),
+                        new_line: "2".to_string(),
+                        text: payload.to_string(),
+                    }],
+                }],
+                notice: Some(payload.to_string()),
+            }],
+            total_files: 1,
+            additions: 2,
+            deletions: 1,
+            truncated: true,
+        }
+    }
+
+    #[test]
+    fn commit_diff_template_escapes_commit_and_diff_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+        let page = CommitDiffTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: false,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            commit_id: payload.to_string(),
+            commit_short_id: payload.to_string(),
+            summary: payload.to_string(),
+            message: payload.to_string(),
+            author: payload.to_string(),
+            date_label: payload.to_string(),
+            is_merge: true,
+            signature: Some(CommitSignatureView {
+                is_valid: true,
+                is_unknown: false,
+                label: payload.to_string(),
+                detail: payload.to_string(),
+            }),
+            commit_url: payload.to_string(),
+            history_url: payload.to_string(),
+            note: Some(payload.to_string()),
+            changes: sample_diff_summary(payload),
+        }
+        .render_or_500();
+        assert!(page.contains(escaped));
+        assert!(!page.contains(payload));
+        assert!(page.contains("diff-line-add"));
+        assert!(page.contains("Файлы коммита"));
+    }
+
+    #[test]
+    fn compare_template_escapes_selected_commits_and_diff_data() {
+        let payload = r#"" onmouseover="alert(1)"#;
+        let escaped = "&#34; onmouseover=&#34;alert(1)";
+        let commit_ref = || CommitRefView {
+            id: payload.to_string(),
+            short_id: payload.to_string(),
+            summary: payload.to_string(),
+            author: payload.to_string(),
+            date_label: payload.to_string(),
+            url: payload.to_string(),
+            diff_url: payload.to_string(),
+        };
+        let page = CompareTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: false,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            is_owner: true,
+            base: commit_ref(),
+            head: commit_ref(),
+            history_url: payload.to_string(),
+            files_url: payload.to_string(),
+            changes: sample_diff_summary(payload),
+        }
+        .render_or_500();
+        assert!(page.contains(escaped));
+        assert!(!page.contains(payload));
+        assert!(page.contains("Сравнение коммитов"));
+        assert!(page.contains("diff-line-add"));
     }
 
     #[test]
