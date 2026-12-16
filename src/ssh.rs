@@ -220,31 +220,23 @@ impl server::Handler for Handler {
         }
 
         // push только owner и никогда в зеркало
-        if service == "receive-pack" {
-            let is_mirror = metadata_mgr
+        let is_mirror = service == "receive-pack"
+            && metadata_mgr
                 .is_mirror(owner, repo_name)
                 .await
                 .unwrap_or(false);
-            let denial = if is_mirror {
-                Some("Push denied: repository is a read-only mirror")
-            } else if user != owner {
-                Some("Push access denied: not the repository owner")
-            } else {
-                None
-            };
-            if let Some(message) = denial {
-                warn!(
-                    "push denied: user={} owner={} repo={} ({message})",
-                    user, owner, repo
-                );
-                let handle = session.handle();
-                session.channel_success(channel)?;
-                let _ = session.data(channel, pkt_line_err(message));
-                let _ = handle.exit_status_request(channel, 1).await;
-                let _ = session.eof(channel);
-                let _ = session.close(channel);
-                return Ok(());
-            }
+        if let Some(message) = push_denial(service, &user, owner, is_mirror) {
+            warn!(
+                "push denied: user={} owner={} repo={} ({message})",
+                user, owner, repo
+            );
+            let handle = session.handle();
+            session.channel_success(channel)?;
+            let _ = session.data(channel, pkt_line_err(message));
+            let _ = handle.exit_status_request(channel, 1).await;
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
+            return Ok(());
         }
 
         info!(
@@ -404,6 +396,20 @@ impl server::Handler for Handler {
     }
 }
 
+/// Чистая проверка запрета push: только владелец, не `public` и не зеркало.
+fn push_denial(service: &str, user: &str, owner: &str, is_mirror: bool) -> Option<&'static str> {
+    if service != "receive-pack" {
+        return None;
+    }
+    if is_mirror {
+        Some("Push denied: repository is a read-only mirror")
+    } else if user == "public" || user != owner {
+        Some("Push access denied: not the repository owner")
+    } else {
+        None
+    }
+}
+
 fn setup_landlock(repo_path: &PathBuf) -> Result<(), landlock::RulesetError> {
     use landlock::{
         ABI, Access, AccessFs, BitFlags, CreateRulesetError, PathBeneath, PathFd, Ruleset,
@@ -549,6 +555,32 @@ mod tests {
             .unwrap();
         assert!(matches!(auth, Auth::Reject { .. }));
         assert!(handler.user.is_none());
+    }
+
+    #[test]
+    fn public_cannot_push_to_foreign_repositories() {
+        assert_eq!(
+            push_denial("receive-pack", "public", "alice", false),
+            Some("Push access denied: not the repository owner")
+        );
+        // Псевдопользователь public не может пушить даже в репозиторий с owner=public.
+        assert_eq!(
+            push_denial("receive-pack", "public", "public", false),
+            Some("Push access denied: not the repository owner")
+        );
+        // Чтение (upload-pack) не блокируется проверкой push.
+        assert_eq!(push_denial("upload-pack", "public", "alice", false), None);
+        // Владелец может пушить в свой обычный репозиторий, но не в зеркало.
+        assert_eq!(push_denial("receive-pack", "alice", "alice", false), None);
+        assert_eq!(
+            push_denial("receive-pack", "alice", "alice", true),
+            Some("Push denied: repository is a read-only mirror")
+        );
+        // Чужой пользователь тоже не может пушить.
+        assert_eq!(
+            push_denial("receive-pack", "bob", "alice", false),
+            Some("Push access denied: not the repository owner")
+        );
     }
 
     #[test]

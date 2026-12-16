@@ -171,6 +171,10 @@ impl RepositoryMetadataManager {
         let Some(username) = user else {
             return false;
         };
+        // Псевдопользователь public предназначен только для чтения публичных репозиториев.
+        if username == "public" {
+            return false;
+        }
 
         username == owner || metadata.collaborators.iter().any(|c| c == username)
     }
@@ -600,6 +604,36 @@ mod tests {
         ));
         assert!(!RepositoryMetadataManager::metadata_allows(
             &meta, "alice", None
+        ));
+    }
+
+    #[test]
+    fn public_cannot_read_private_repositories() {
+        let private = metadata(Visibility::Private, &[]);
+        assert!(!RepositoryMetadataManager::metadata_allows(
+            &private,
+            "alice",
+            Some("public")
+        ));
+        let private_with_collaborator = metadata(Visibility::Private, &["bob"]);
+        assert!(!RepositoryMetadataManager::metadata_allows(
+            &private_with_collaborator,
+            "alice",
+            Some("public")
+        ));
+        // Даже если в старых данных public оказался в collaborators, приватный репозиторий скрыт.
+        let private_with_public = metadata(Visibility::Private, &["public"]);
+        assert!(!RepositoryMetadataManager::metadata_allows(
+            &private_with_public,
+            "alice",
+            Some("public")
+        ));
+
+        let public = metadata(Visibility::Public, &[]);
+        assert!(RepositoryMetadataManager::metadata_allows(
+            &public,
+            "alice",
+            Some("public")
         ));
     }
 
