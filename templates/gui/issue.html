@@ -1,0 +1,122 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <a href="{{ issues_url }}">Issues</a>
+    <span>/</span>
+    <span>#{{ number }}</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ title }} <span class="issue-number">#{{ number }}</span></h1>
+      <span class="issue-badge {{ state_class }}">{{ state_label }}</span>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if can_edit %}
+        <a class="btn btn-sm" href="{{ edit_url }}">Редактировать</a>
+      {% endif %}
+      {% if can_modify %}
+        <form method="post" action="{{ state_action }}" style="margin:0">
+          <input type="hidden" name="state" value="{% if is_closed %}open{% else %}closed{% endif %}">
+          <button type="submit" class="btn btn-sm">{% if is_closed %}Переоткрыть{% else %}Закрыть{% endif %}</button>
+        </form>
+      {% endif %}
+      {% if is_owner || is_admin %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    <div class="subbar-actions">
+      <a class="btn btn-sm" href="{{ files_url }}">Файлы</a>
+      <a class="btn btn-sm" href="{{ history_url }}">История</a>
+      <a class="btn btn-sm" href="{{ issues_url }}">Issues</a>
+    </div>
+  </div>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
+
+  <div class="issue-meta-line">
+    {{ author }} создал {{ created_label }} · обновлён {{ updated_label }}
+    {% if let Some(note) = closed_note %} · {{ note }}{% endif %}
+  </div>
+
+  <article class="issue-card">
+    <div class="issue-card-head">
+      <span class="mini-avatar">{{ author_initial }}</span>
+      <strong>{{ author }}</strong>
+      <span class="issue-card-date">{{ created_label }}</span>
+    </div>
+    {% if body.is_empty() %}
+      <p class="settings-hint">Описание не заполнено.</p>
+    {% else %}
+      <div class="issue-card-body">{{ body }}</div>
+    {% endif %}
+  </article>
+
+  <section class="issue-comments">
+    <h2>Комментарии <span class="counter">{{ comments.len() }}</span></h2>
+    {% for c in comments %}
+      <article class="issue-card issue-comment">
+        <div class="issue-card-head">
+          <span class="mini-avatar">{{ c.author_initial }}</span>
+          <strong>{{ c.author }}</strong>
+          <span class="issue-card-date">{{ c.created_label }}</span>
+        </div>
+        <div class="issue-card-body">{{ c.body }}</div>
+      </article>
+    {% endfor %}
+  </section>
+
+  {% if let Some(_) = user %}
+    <form class="issue-comment-form" method="post" action="{{ comment_action }}">
+      <h2>Добавить комментарий</h2>
+      <textarea name="body" rows="5" required maxlength="20000" placeholder="Ваш комментарий..."></textarea>
+      <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">Отправить</button>
+      </div>
+    </form>
+  {% else %}
+    <p class="settings-hint"><a href="/login">Войдите</a>, чтобы оставить комментарий.</p>
+  {% endif %}
+</div>
+{% endblock %}

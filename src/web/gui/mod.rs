@@ -8,6 +8,10 @@ use crate::{
     config::Config,
     git::create_bare_repo::create_bare_repo,
     gpg::{GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
+    issues::{
+        Issue, IssueManager, IssueState, can_modify_issue, validate_comment_body,
+        validate_issue_fields,
+    },
     mirror,
     repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
     validate::{is_valid_repo_name, is_valid_username},
@@ -21,9 +25,11 @@ use crate::{
             AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
             Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView,
             CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView,
-            DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, LanguageView,
-            LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
-            SettingsTemplate, UpstreamBranchView, UserSettingsTemplate, format_updated_label,
+            DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentView,
+            IssueEntryView, IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate,
+            LanguageView, LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry,
+            RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
+            format_time_label, format_updated_label,
         },
     },
 };
@@ -40,6 +46,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tower_sessions::{Expiry, Session, SessionManagerLayer, cookie::time::Duration};
@@ -66,6 +73,7 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .merge(admin_routes())
         .route("/repo/{owner}/{repo}", get(repo_view))
         .route("/repo/{owner}/{repo}/commits", get(repo_commits))
+        .merge(issue_routes())
         .route("/repo/{owner}/{repo}/commit/{rev}", get(repo_commit_view))
         .route(
             "/repo/{owner}/{repo}/commit/{rev}/diff",
@@ -135,6 +143,28 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .with_state(config.clone());
 
     Ok(app)
+}
+
+fn issue_routes() -> Router<Config> {
+    Router::new()
+        .route(
+            "/repo/{owner}/{repo}/issues",
+            get(issues_list).post(issue_create_submit),
+        )
+        .route("/repo/{owner}/{repo}/issues/new", get(issue_new_form))
+        .route("/repo/{owner}/{repo}/issues/{number}", get(issue_view))
+        .route(
+            "/repo/{owner}/{repo}/issues/{number}/edit",
+            get(issue_edit_form).post(issue_edit_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/issues/{number}/comments",
+            post(issue_comment_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/issues/{number}/state",
+            post(issue_state_submit),
+        )
 }
 
 fn admin_routes() -> Router<Config> {
@@ -1895,6 +1925,710 @@ async fn ensure_read_access(
     }
 }
 
+// -------------------- Issues --------------------
+
+const ISSUES_PER_PAGE: usize = 50;
+const MAX_ISSUES_PAGE: i64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueFilter {
+    Open,
+    Closed,
+    All,
+}
+
+impl IssueFilter {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("closed") => Self::Closed,
+            Some("all") => Self::All,
+            _ => Self::Open,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::All => "all",
+        }
+    }
+
+    const fn state(self) -> Option<IssueState> {
+        match self {
+            Self::Open => Some(IssueState::Open),
+            Self::Closed => Some(IssueState::Closed),
+            Self::All => None,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct IssuesQuery {
+    state: Option<String>,
+    page: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct IssueQuery {
+    saved: Option<String>,
+    err: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IssueForm {
+    title: String,
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentForm {
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct IssueStateForm {
+    state: String,
+}
+
+fn parse_page(raw: Option<&str>) -> i64 {
+    raw.and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(1)
+        .clamp(1, MAX_ISSUES_PAGE)
+}
+
+fn parse_issue_number(raw: &str) -> Option<i64> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i64>().ok().filter(|number| *number > 0)
+}
+
+fn render_issue_not_found() -> Response {
+    render_error_page(StatusCode::NOT_FOUND, "Issue не найден", "Issue not found")
+}
+
+fn render_forbidden_issue_action() -> Response {
+    render_error_page(
+        StatusCode::FORBIDDEN,
+        "Доступ запрещён",
+        "You cannot modify this issue",
+    )
+}
+
+fn format_comment_count(count: i64) -> String {
+    let count = count.max(0);
+    let last_two = count % 100;
+    let last = count % 10;
+    let word = if (11..=14).contains(&last_two) {
+        "комментариев"
+    } else {
+        match last {
+            1 => "комментарий",
+            2..=4 => "комментария",
+            _ => "комментариев",
+        }
+    };
+    format!("{count} {word}")
+}
+
+fn issue_list_url(owner: &str, repo: &str, filter: IssueFilter, page: i64) -> String {
+    let mut url = format!("/repo/{owner}/{repo}/issues?state={}", filter.as_str());
+    if page > 1 {
+        let _ = write!(url, "&page={page}");
+    }
+    url
+}
+
+fn issue_message(saved: Option<&str>) -> Option<String> {
+    match saved {
+        Some("created") => Some("Issue создан".to_string()),
+        Some("comment") => Some("Комментарий добавлен".to_string()),
+        Some("state") => Some("Статус issue обновлён".to_string()),
+        Some("edited") => Some("Issue обновлён".to_string()),
+        _ => None,
+    }
+}
+
+fn issue_redirect(
+    owner: &str,
+    repo: &str,
+    number: i64,
+    saved: Option<&str>,
+    err: Option<&str>,
+) -> Response {
+    let mut url = format!("/repo/{owner}/{repo}/issues/{number}");
+    if let Some(saved) = saved {
+        url.push_str("?saved=");
+        url.push_str(&utf8_percent_encode(saved, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+fn build_issue_tabs(
+    owner: &str,
+    repo: &str,
+    active: IssueFilter,
+    counts: crate::issues::IssueCounts,
+) -> Vec<IssueTabView> {
+    vec![
+        IssueTabView {
+            label: "Открытые".to_string(),
+            url: issue_list_url(owner, repo, IssueFilter::Open, 1),
+            count: counts.open,
+            active: active == IssueFilter::Open,
+        },
+        IssueTabView {
+            label: "Закрытые".to_string(),
+            url: issue_list_url(owner, repo, IssueFilter::Closed, 1),
+            count: counts.closed,
+            active: active == IssueFilter::Closed,
+        },
+        IssueTabView {
+            label: "Все".to_string(),
+            url: issue_list_url(owner, repo, IssueFilter::All, 1),
+            count: counts.total(),
+            active: active == IssueFilter::All,
+        },
+    ]
+}
+
+async fn load_issue_for_read(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: Option<&str>,
+    raw_number: &str,
+) -> Result<(RepositoryMetadata, Issue), Response> {
+    let metadata = ensure_read_access(config, owner, repo, username).await?;
+    let Some(number) = parse_issue_number(raw_number) else {
+        return Err(render_issue_not_found());
+    };
+    let manager = IssueManager::new(crate::db::get());
+    match manager.get(owner, repo, number).await {
+        Ok(Some(issue)) => Ok((metadata, issue)),
+        Ok(None) => Err(render_issue_not_found()),
+        Err(error) => {
+            warn!("Failed to load issue #{number} for {owner}/{repo}: {error}");
+            Err(render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить issue",
+            ))
+        }
+    }
+}
+
+async fn issues_list(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    Query(query): Query<IssuesQuery>,
+    State(config): State<Config>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let metadata = match ensure_read_access(&config, &owner, &repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let chrome = load_page_chrome(&owner, &repo_path, username.as_deref(), &metadata).await;
+    let filter = IssueFilter::parse(query.state.as_deref());
+    let page = parse_page(query.page.as_deref());
+    let manager = IssueManager::new(crate::db::get());
+    let counts = match manager.counts(&owner, &repo).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            warn!("Failed to count issues for {owner}/{repo}: {error}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить issues",
+            );
+        }
+    };
+    let total = match filter {
+        IssueFilter::Open => counts.open,
+        IssueFilter::Closed => counts.closed,
+        IssueFilter::All => counts.total(),
+    };
+    let page_u64 = u64::try_from(page).unwrap_or(1);
+    let per_page = u64::try_from(ISSUES_PER_PAGE).unwrap_or(50);
+    let skip = page_u64.saturating_sub(1).saturating_mul(per_page);
+    let limit = i64::try_from(ISSUES_PER_PAGE).unwrap_or(50);
+    let issues = match manager
+        .list(&owner, &repo, filter.state(), skip, limit)
+        .await
+    {
+        Ok(issues) => issues,
+        Err(error) => {
+            warn!("Failed to list issues for {owner}/{repo}: {error}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить issues",
+            );
+        }
+    };
+    let now_ts = now_unix();
+    let issue_entries = issues
+        .into_iter()
+        .map(|issue| {
+            let is_open = issue.state == IssueState::Open;
+            IssueEntryView {
+                number: issue.number,
+                title: issue.title,
+                author: issue.author,
+                state_class: if is_open { "open" } else { "closed" }.to_string(),
+                state_label: if is_open {
+                    "Открыт"
+                } else {
+                    "Закрыт"
+                }
+                .to_string(),
+                comments_label: format_comment_count(issue.comment_count),
+                created_label: format_time_label(issue.created_at, now_ts),
+                updated_label: format_time_label(issue.updated_at, now_ts),
+                url: format!("/repo/{owner}/{repo}/issues/{}", issue.number),
+            }
+        })
+        .collect();
+    let tabs = build_issue_tabs(&owner, &repo, filter, counts);
+    let has_next = page_u64.saturating_mul(per_page) < total;
+    let prev_url = (page > 1).then(|| issue_list_url(&owner, &repo, filter, page - 1));
+    let next_url = has_next.then(|| issue_list_url(&owner, &repo, filter, page + 1));
+
+    Html(
+        IssuesTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: chrome.admin,
+            owner: owner.clone(),
+            repo: repo.clone(),
+            is_private: chrome.is_private,
+            is_owner: chrome.is_owner,
+            tabs,
+            issues: issue_entries,
+            can_create: username.is_some(),
+            new_issue_url: format!("/repo/{owner}/{repo}/issues/new"),
+            issues_url: format!("/repo/{owner}/{repo}/issues"),
+            files_url: tree_url_at(&owner, &repo, None, None, &[]),
+            history_url: history_branch_url(&owner, &repo, None),
+            prev_url,
+            next_url,
+            message: None,
+            error: None,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+struct IssueFormPage<'a> {
+    config: &'a Config,
+    owner: &'a str,
+    repo: &'a str,
+    metadata: &'a RepositoryMetadata,
+    username: &'a str,
+    edit_number: Option<i64>,
+    title_value: String,
+    body_value: String,
+    error: Option<String>,
+    status: StatusCode,
+}
+
+async fn render_issue_form_page(page: IssueFormPage<'_>) -> Response {
+    let repo_path = page
+        .config
+        .general
+        .repos_base
+        .join(page.owner)
+        .join(page.repo);
+    let chrome = load_page_chrome(page.owner, &repo_path, Some(page.username), page.metadata).await;
+    let issues_url = format!("/repo/{}/{}/issues", page.owner, page.repo);
+    let (heading, action_url, cancel_url, submit_label) = match page.edit_number {
+        None => (
+            "Новый issue".to_string(),
+            format!("/repo/{}/{}/issues", page.owner, page.repo),
+            issues_url.clone(),
+            "Создать issue".to_string(),
+        ),
+        Some(number) => (
+            "Редактировать issue".to_string(),
+            format!("/repo/{}/{}/issues/{number}/edit", page.owner, page.repo),
+            format!("/repo/{}/{}/issues/{number}", page.owner, page.repo),
+            "Сохранить".to_string(),
+        ),
+    };
+    let template = IssueFormTemplate {
+        user: page.username.to_string(),
+        avatar_initial: avatar_initial(Some(page.username)),
+        is_admin: chrome.admin,
+        owner: page.owner.to_string(),
+        repo: page.repo.to_string(),
+        is_private: chrome.is_private,
+        is_owner: chrome.is_owner,
+        heading,
+        action_url,
+        cancel_url,
+        submit_label,
+        title_value: page.title_value,
+        body_value: page.body_value,
+        error: page.error,
+        issues_url,
+        files_url: tree_url_at(page.owner, page.repo, None, None, &[]),
+        history_url: history_branch_url(page.owner, page.repo, None),
+    };
+    (page.status, Html(template.render_or_500())).into_response()
+}
+
+async fn issue_new_form(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let metadata = match ensure_read_access(&config, &owner, &repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let Some(username) = username else {
+        return Redirect::to("/login").into_response();
+    };
+    render_issue_form_page(IssueFormPage {
+        config: &config,
+        owner: &owner,
+        repo: &repo,
+        metadata: &metadata,
+        username: &username,
+        edit_number: None,
+        title_value: String::new(),
+        body_value: String::new(),
+        error: None,
+        status: StatusCode::OK,
+    })
+    .await
+}
+
+async fn issue_create_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueForm>,
+) -> Response {
+    let metadata = match ensure_read_access(&config, &owner, &repo, Some(&username)).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    match validate_issue_fields(&form.title, &form.body) {
+        Ok((title, body)) => {
+            let manager = IssueManager::new(crate::db::get());
+            match manager
+                .create(&owner, &repo, &username, &title, &body, now_unix())
+                .await
+            {
+                Ok(number) => Redirect::to(&format!(
+                    "/repo/{owner}/{repo}/issues/{number}?saved=created"
+                ))
+                .into_response(),
+                Err(error) => {
+                    warn!("Failed to create issue in {owner}/{repo}: {error}");
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Не удалось создать issue",
+                    )
+                }
+            }
+        }
+        Err(message) => {
+            render_issue_form_page(IssueFormPage {
+                config: &config,
+                owner: &owner,
+                repo: &repo,
+                metadata: &metadata,
+                username: &username,
+                edit_number: None,
+                title_value: form.title,
+                body_value: form.body,
+                error: Some(message.to_string()),
+                status: StatusCode::BAD_REQUEST,
+            })
+            .await
+        }
+    }
+}
+
+async fn issue_view(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    Query(query): Query<IssueQuery>,
+    State(config): State<Config>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, username.as_deref(), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let chrome = load_page_chrome(&owner, &repo_path, username.as_deref(), &metadata).await;
+    let can_modify = can_modify_issue(
+        username.as_deref(),
+        &owner,
+        &metadata.collaborators,
+        &issue.author,
+        chrome.admin,
+    );
+    let now_ts = now_unix();
+    let comments = issue
+        .comments
+        .iter()
+        .map(|comment| IssueCommentView {
+            author: comment.author.clone(),
+            author_initial: avatar_initial(Some(&comment.author)),
+            body: comment.body.clone(),
+            created_label: format_time_label(comment.created_at, now_ts),
+        })
+        .collect();
+    let is_closed = issue.state == IssueState::Closed;
+    let closed_note = issue.closed_at.map(|closed_at| {
+        let actor = issue.closed_by.as_deref().unwrap_or("—");
+        format!("закрыт: {actor} · {}", format_time_label(closed_at, now_ts))
+    });
+    let base_url = format!("/repo/{owner}/{repo}/issues/{}", issue.number);
+    let issues_url = format!("/repo/{owner}/{repo}/issues");
+    let message = issue_message(query.saved.as_deref());
+    let error = query.err.filter(|message| !message.is_empty());
+
+    Html(
+        IssueTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: chrome.admin,
+            owner: owner.clone(),
+            repo: repo.clone(),
+            is_private: chrome.is_private,
+            is_owner: chrome.is_owner,
+            number: issue.number,
+            title: issue.title,
+            body: issue.body,
+            author_initial: avatar_initial(Some(&issue.author)),
+            author: issue.author,
+            state_class: if is_closed { "closed" } else { "open" }.to_string(),
+            state_label: if is_closed {
+                "Закрыт"
+            } else {
+                "Открыт"
+            }
+            .to_string(),
+            is_closed,
+            created_label: format_time_label(issue.created_at, now_ts),
+            updated_label: format_time_label(issue.updated_at, now_ts),
+            closed_note,
+            comments,
+            can_modify,
+            can_edit: can_modify,
+            edit_url: format!("{base_url}/edit"),
+            state_action: format!("{base_url}/state"),
+            comment_action: format!("{base_url}/comments"),
+            issues_url,
+            files_url: tree_url_at(&owner, &repo, None, None, &[]),
+            history_url: history_branch_url(&owner, &repo, None),
+            message,
+            error,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+async fn issue_comment_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueCommentForm>,
+) -> Response {
+    let (_, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    match validate_comment_body(&form.body) {
+        Ok(body) => {
+            let manager = IssueManager::new(crate::db::get());
+            match manager
+                .add_comment(&owner, &repo, issue.number, &username, &body, now_unix())
+                .await
+            {
+                Ok(true) => issue_redirect(&owner, &repo, issue.number, Some("comment"), None),
+                Ok(false) => render_issue_not_found(),
+                Err(error) => {
+                    warn!(
+                        "Failed to add comment to issue #{} in {owner}/{repo}: {error}",
+                        issue.number
+                    );
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Не удалось добавить комментарий",
+                    )
+                }
+            }
+        }
+        Err(message) => issue_redirect(&owner, &repo, issue.number, None, Some(message)),
+    }
+}
+
+async fn issue_state_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueStateForm>,
+) -> Response {
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let admin = is_admin(&username).await;
+    if !can_modify_issue(
+        Some(&username),
+        &owner,
+        &metadata.collaborators,
+        &issue.author,
+        admin,
+    ) {
+        return render_forbidden_issue_action();
+    }
+    let Some(state) = IssueState::parse(form.state.trim()) else {
+        return render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Неверное значение",
+            "Статус должен быть open или closed",
+        );
+    };
+    let manager = IssueManager::new(crate::db::get());
+    match manager
+        .set_state(&owner, &repo, issue.number, state, &username, now_unix())
+        .await
+    {
+        Ok(true) => issue_redirect(&owner, &repo, issue.number, Some("state"), None),
+        Ok(false) => render_issue_not_found(),
+        Err(error) => {
+            warn!(
+                "Failed to update state of issue #{} in {owner}/{repo}: {error}",
+                issue.number
+            );
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось обновить статус issue",
+            )
+        }
+    }
+}
+
+async fn issue_edit_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let admin = is_admin(&username).await;
+    if !can_modify_issue(
+        Some(&username),
+        &owner,
+        &metadata.collaborators,
+        &issue.author,
+        admin,
+    ) {
+        return render_forbidden_issue_action();
+    }
+    render_issue_form_page(IssueFormPage {
+        config: &config,
+        owner: &owner,
+        repo: &repo,
+        metadata: &metadata,
+        username: &username,
+        edit_number: Some(issue.number),
+        title_value: issue.title,
+        body_value: issue.body,
+        error: None,
+        status: StatusCode::OK,
+    })
+    .await
+}
+
+async fn issue_edit_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueForm>,
+) -> Response {
+    let (metadata, issue) =
+        match load_issue_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let admin = is_admin(&username).await;
+    if !can_modify_issue(
+        Some(&username),
+        &owner,
+        &metadata.collaborators,
+        &issue.author,
+        admin,
+    ) {
+        return render_forbidden_issue_action();
+    }
+    match validate_issue_fields(&form.title, &form.body) {
+        Ok((title, body)) => {
+            let manager = IssueManager::new(crate::db::get());
+            match manager
+                .update_text(&owner, &repo, issue.number, &title, &body, now_unix())
+                .await
+            {
+                Ok(true) => issue_redirect(&owner, &repo, issue.number, Some("edited"), None),
+                Ok(false) => render_issue_not_found(),
+                Err(error) => {
+                    warn!(
+                        "Failed to update issue #{} in {owner}/{repo}: {error}",
+                        issue.number
+                    );
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Не удалось обновить issue",
+                    )
+                }
+            }
+        }
+        Err(message) => {
+            render_issue_form_page(IssueFormPage {
+                config: &config,
+                owner: &owner,
+                repo: &repo,
+                metadata: &metadata,
+                username: &username,
+                edit_number: Some(issue.number),
+                title_value: form.title,
+                body_value: form.body,
+                error: Some(message.to_string()),
+                status: StatusCode::BAD_REQUEST,
+            })
+            .await
+        }
+    }
+}
+
 // -------------------- Страница настроек репозитория --------------------
 
 // TODO: добавить переименование репозитория и управление коллабораторами
@@ -2557,6 +3291,36 @@ async fn transfer_repo_form(
         );
     }
 
+    let issues_mgr = IssueManager::new(crate::db::get());
+    if let Err(e) = issues_mgr
+        .transfer_repository(&owner, &repo, new_owner)
+        .await
+    {
+        warn!(
+            "Failed to transfer issues for {owner}/{repo} to {new_owner}: {e}; rolling back metadata and directory move"
+        );
+        if let Err(rollback_error) = issues_mgr
+            .transfer_repository(new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back issues transfer for {owner}/{repo}: {rollback_error}");
+        }
+        if let Err(rollback_error) = metadata_mgr
+            .transfer_repository(new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back metadata transfer for {owner}/{repo}: {rollback_error}");
+        }
+        let old_path = config.general.repos_base.join(&owner).join(&repo);
+        rollback_repository_move(&moved_path, &old_path);
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Не удалось перенести issues репозитория"),
+        );
+    }
+
     let message = format!("Репозиторий {owner}/{repo} перенесён пользователю {new_owner}");
     info!("{message}");
     dashboard_redirect_with_message(&message)
@@ -2600,6 +3364,10 @@ async fn delete_repo_form(
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
     if let Err(e) = metadata_mgr.delete_metadata(&owner, &repo).await {
         warn!("Failed to delete metadata for {owner}/{repo}: {e}");
+    }
+    let issues_mgr = IssueManager::new(crate::db::get());
+    if let Err(e) = issues_mgr.delete_for_repo(&owner, &repo).await {
+        warn!("Failed to delete issues for {owner}/{repo}: {e}");
     }
 
     Redirect::to("/").into_response()
@@ -3516,6 +4284,10 @@ async fn admin_delete_repo(
     if let Err(e) = metadata_mgr.delete_metadata(&owner, &repo).await {
         warn!("Failed to delete metadata for {owner}/{repo}: {e}");
     }
+    let issues_mgr = IssueManager::new(crate::db::get());
+    if let Err(e) = issues_mgr.delete_for_repo(&owner, &repo).await {
+        warn!("Failed to delete issues for {owner}/{repo}: {e}");
+    }
     admin_redirect(Some(&format!("Репозиторий {owner}/{repo} удалён")), None)
 }
 
@@ -3703,6 +4475,82 @@ mod tests {
         assert_eq!(parse_commit_rev("abcdefg"), None);
         assert_eq!(parse_commit_rev("../HEAD"), None);
         assert_eq!(parse_commit_rev("HEAD"), None);
+    }
+
+    #[test]
+    fn parses_issue_numbers_and_pages() {
+        assert_eq!(parse_issue_number("1"), Some(1));
+        assert_eq!(parse_issue_number("42"), Some(42));
+        assert_eq!(parse_issue_number("0"), None);
+        assert_eq!(parse_issue_number("-1"), None);
+        assert_eq!(parse_issue_number("+1"), None);
+        assert_eq!(parse_issue_number("1a"), None);
+        assert_eq!(parse_issue_number(""), None);
+
+        assert_eq!(parse_page(None), 1);
+        assert_eq!(parse_page(Some("3")), 3);
+        assert_eq!(parse_page(Some("0")), 1);
+        assert_eq!(parse_page(Some("bad")), 1);
+        assert_eq!(parse_page(Some("999999")), MAX_ISSUES_PAGE);
+    }
+
+    #[test]
+    fn formats_comment_counts_and_issue_messages() {
+        assert_eq!(format_comment_count(0), "0 комментариев");
+        assert_eq!(format_comment_count(1), "1 комментарий");
+        assert_eq!(format_comment_count(2), "2 комментария");
+        assert_eq!(format_comment_count(4), "4 комментария");
+        assert_eq!(format_comment_count(5), "5 комментариев");
+        assert_eq!(format_comment_count(11), "11 комментариев");
+        assert_eq!(format_comment_count(21), "21 комментарий");
+        assert_eq!(format_comment_count(-3), "0 комментариев");
+
+        assert_eq!(
+            issue_message(Some("created")).as_deref(),
+            Some("Issue создан")
+        );
+        assert_eq!(
+            issue_message(Some("comment")).as_deref(),
+            Some("Комментарий добавлен")
+        );
+        assert_eq!(
+            issue_message(Some("state")).as_deref(),
+            Some("Статус issue обновлён")
+        );
+        assert_eq!(
+            issue_message(Some("edited")).as_deref(),
+            Some("Issue обновлён")
+        );
+        assert_eq!(issue_message(None), None);
+    }
+
+    #[test]
+    fn builds_issue_list_urls_and_tabs() {
+        assert_eq!(
+            issue_list_url("alice", "repo", IssueFilter::Open, 1),
+            "/repo/alice/repo/issues?state=open"
+        );
+        assert_eq!(
+            issue_list_url("alice", "repo", IssueFilter::All, 2),
+            "/repo/alice/repo/issues?state=all&page=2"
+        );
+        let tabs = build_issue_tabs(
+            "alice",
+            "repo",
+            IssueFilter::Closed,
+            crate::issues::IssueCounts { open: 2, closed: 3 },
+        );
+        assert_eq!(tabs.len(), 3);
+        assert!(tabs[1].active);
+        assert_eq!(tabs[0].count, 2);
+        assert_eq!(tabs[1].count, 3);
+        assert_eq!(tabs[2].count, 5);
+        assert_eq!(
+            IssueFilter::parse(Some("closed")).state(),
+            Some(IssueState::Closed)
+        );
+        assert_eq!(IssueFilter::parse(Some("all")).state(), None);
+        assert_eq!(IssueFilter::parse(None), IssueFilter::Open);
     }
 
     #[test]

@@ -283,6 +283,120 @@ pub struct CompareTemplate {
     pub changes: DiffSummaryView,
 }
 
+/// Вкладка фильтра списка issue.
+#[derive(Clone)]
+pub struct IssueTabView {
+    pub label: String,
+    pub url: String,
+    pub count: u64,
+    pub active: bool,
+}
+
+/// Issue в списке репозитория.
+#[derive(Clone)]
+pub struct IssueEntryView {
+    pub number: i64,
+    pub title: String,
+    pub author: String,
+    pub state_class: String,
+    pub state_label: String,
+    pub comments_label: String,
+    pub created_label: String,
+    pub updated_label: String,
+    pub url: String,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/issues.html")]
+pub struct IssuesTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub tabs: Vec<IssueTabView>,
+    pub issues: Vec<IssueEntryView>,
+    pub can_create: bool,
+    pub new_issue_url: String,
+    pub issues_url: String,
+    pub files_url: String,
+    pub history_url: String,
+    pub prev_url: Option<String>,
+    pub next_url: Option<String>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Комментарий к issue на странице просмотра.
+#[derive(Clone)]
+pub struct IssueCommentView {
+    pub author: String,
+    pub author_initial: String,
+    pub body: String,
+    pub created_label: String,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/issue.html")]
+pub struct IssueTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub number: i64,
+    pub title: String,
+    pub body: String,
+    pub author: String,
+    pub author_initial: String,
+    pub state_class: String,
+    pub state_label: String,
+    pub is_closed: bool,
+    pub created_label: String,
+    pub updated_label: String,
+    pub closed_note: Option<String>,
+    pub comments: Vec<IssueCommentView>,
+    pub can_modify: bool,
+    pub can_edit: bool,
+    pub edit_url: String,
+    pub state_action: String,
+    pub comment_action: String,
+    pub issues_url: String,
+    pub files_url: String,
+    pub history_url: String,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Форма создания или редактирования issue.
+#[derive(Template)]
+#[template(path = "gui/issue_form.html")]
+pub struct IssueFormTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub heading: String,
+    pub action_url: String,
+    pub cancel_url: String,
+    pub submit_label: String,
+    pub title_value: String,
+    pub body_value: String,
+    pub error: Option<String>,
+    pub issues_url: String,
+    pub files_url: String,
+    pub history_url: String,
+}
+
 /// Ветка, увиденная на upstream-сервере.
 #[derive(Clone)]
 pub struct UpstreamBranchView {
@@ -398,6 +512,27 @@ pub fn format_updated_label(updated_ts: i64, now_ts: i64) -> String {
         format!("обновлён {} мес. назад", diff / 2_592_000)
     } else {
         format!("обновлён {} г. назад", diff / 31_536_000)
+    }
+}
+
+/// Человекочитаемая относительная метка времени для issue и комментариев.
+#[must_use]
+pub fn format_time_label(ts: i64, now_ts: i64) -> String {
+    let diff = now_ts.saturating_sub(ts).max(0);
+    if diff < 60 {
+        "только что".to_string()
+    } else if diff < 3_600 {
+        format!("{} мин назад", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} ч назад", diff / 3_600)
+    } else if diff < 172_800 {
+        "вчера".to_string()
+    } else if diff < 2_592_000 {
+        format!("{} дн. назад", diff / 86_400)
+    } else if diff < 31_536_000 {
+        format!("{} мес. назад", diff / 2_592_000)
+    } else {
+        format!("{} г. назад", diff / 31_536_000)
     }
 }
 
@@ -898,6 +1033,202 @@ mod tests {
         assert!(!page.contains(payload));
         assert!(page.contains("Сравнение коммитов"));
         assert!(page.contains("diff-line-add"));
+    }
+
+    #[test]
+    fn formats_relative_time_labels() {
+        let now = 1_800_000_000;
+        assert_eq!(format_time_label(now, now), "только что");
+        assert_eq!(format_time_label(now - 120, now), "2 мин назад");
+        assert_eq!(format_time_label(now - 7_200, now), "2 ч назад");
+        assert_eq!(format_time_label(now - 90_000, now), "вчера");
+        assert_eq!(format_time_label(now - 259_200, now), "3 дн. назад");
+        assert_eq!(format_time_label(now - 5_184_000, now), "2 мес. назад");
+        assert_eq!(format_time_label(now - 63_072_000, now), "2 г. назад");
+    }
+
+    #[test]
+    fn issue_templates_escape_issue_and_comment_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+
+        let issues = IssuesTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            tabs: vec![IssueTabView {
+                label: payload.to_string(),
+                url: payload.to_string(),
+                count: 7,
+                active: true,
+            }],
+            issues: vec![IssueEntryView {
+                number: 1,
+                title: payload.to_string(),
+                author: payload.to_string(),
+                state_class: payload.to_string(),
+                state_label: payload.to_string(),
+                comments_label: payload.to_string(),
+                created_label: payload.to_string(),
+                updated_label: payload.to_string(),
+                url: payload.to_string(),
+            }],
+            can_create: true,
+            new_issue_url: payload.to_string(),
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+            prev_url: Some(payload.to_string()),
+            next_url: Some(payload.to_string()),
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(issues.contains(escaped));
+        assert!(!issues.contains(payload));
+        assert!(issues.contains("Новый issue"));
+        assert!(issues.contains("issue-badge"));
+
+        let issue = IssueTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            number: 42,
+            title: payload.to_string(),
+            body: payload.to_string(),
+            author: payload.to_string(),
+            author_initial: payload.to_string(),
+            state_class: payload.to_string(),
+            state_label: payload.to_string(),
+            is_closed: true,
+            created_label: payload.to_string(),
+            updated_label: payload.to_string(),
+            closed_note: Some(payload.to_string()),
+            comments: vec![IssueCommentView {
+                author: payload.to_string(),
+                author_initial: payload.to_string(),
+                body: payload.to_string(),
+                created_label: payload.to_string(),
+            }],
+            can_modify: true,
+            can_edit: true,
+            edit_url: payload.to_string(),
+            state_action: payload.to_string(),
+            comment_action: payload.to_string(),
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(issue.contains(escaped));
+        assert!(!issue.contains(payload));
+        assert!(issue.contains("#42"));
+        assert!(issue.contains("Переоткрыть"));
+        assert!(issue.contains("Добавить комментарий"));
+    }
+
+    #[test]
+    fn issue_form_template_escapes_issue_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+        let form = IssueFormTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            heading: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            submit_label: payload.to_string(),
+            title_value: payload.to_string(),
+            body_value: payload.to_string(),
+            error: Some(payload.to_string()),
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(form.contains(escaped));
+        assert!(!form.contains(payload));
+        assert!(form.contains(r#"name="title""#));
+        assert!(form.contains(r#"name="body""#));
+    }
+
+    #[test]
+    fn issue_templates_escape_attribute_breakout_quotes() {
+        let payload = r#"" autofocus onfocus="alert(1)"#;
+        let escaped = "&#34; autofocus onfocus=&#34;alert(1)";
+        let form = IssueFormTemplate {
+            user: "alice".to_string(),
+            avatar_initial: "A".to_string(),
+            is_admin: false,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            is_owner: true,
+            heading: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            submit_label: payload.to_string(),
+            title_value: payload.to_string(),
+            body_value: payload.to_string(),
+            error: None,
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(form.contains(escaped));
+        assert!(!form.contains(payload));
+
+        let issue = IssueTemplate {
+            user: None,
+            avatar_initial: "?".to_string(),
+            is_admin: false,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: false,
+            is_owner: false,
+            number: 1,
+            title: payload.to_string(),
+            body: payload.to_string(),
+            author: payload.to_string(),
+            author_initial: payload.to_string(),
+            state_class: payload.to_string(),
+            state_label: payload.to_string(),
+            is_closed: false,
+            created_label: payload.to_string(),
+            updated_label: payload.to_string(),
+            closed_note: Some(payload.to_string()),
+            comments: Vec::new(),
+            can_modify: false,
+            can_edit: false,
+            edit_url: payload.to_string(),
+            state_action: payload.to_string(),
+            comment_action: payload.to_string(),
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+            message: None,
+            error: None,
+        }
+        .render_or_500();
+        assert!(issue.contains(escaped));
+        assert!(!issue.contains(payload));
+        assert!(issue.contains("Войдите"));
     }
 
     #[test]

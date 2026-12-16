@@ -7,8 +7,9 @@ use uu_git_server::web::gui::templates::{
     AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView, Breadcrumb,
     CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView, CommitsTemplate,
     CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView, DiffSummaryView,
-    ErrorTemplate, FileDiffView, FileEntryView, LanguageView, LoginTemplate, MirrorView,
-    RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
+    ErrorTemplate, FileDiffView, FileEntryView, IssueCommentView, IssueEntryView,
+    IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate,
+    MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate,
     UpstreamBranchView, UserSettingsTemplate,
 };
 
@@ -384,6 +385,106 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&compare, &raw, &escaped, "compare page");
+
+    // Issues: список, карточка issue с комментариями и форма.
+    let issues = IssuesTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        tabs: vec![IssueTabView {
+            label: raw.clone(),
+            url: raw.clone(),
+            count: 1,
+            active: true,
+        }],
+        issues: vec![IssueEntryView {
+            number: 1,
+            title: raw.clone(),
+            author: raw.clone(),
+            state_class: raw.clone(),
+            state_label: raw.clone(),
+            comments_label: raw.clone(),
+            created_label: raw.clone(),
+            updated_label: raw.clone(),
+            url: raw.clone(),
+        }],
+        can_create: true,
+        new_issue_url: raw.clone(),
+        issues_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+        prev_url: Some(raw.clone()),
+        next_url: Some(raw.clone()),
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&issues, &raw, &escaped, "issues list page");
+
+    let issue = IssueTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        number: 1,
+        title: raw.clone(),
+        body: raw.clone(),
+        author: raw.clone(),
+        author_initial: raw.clone(),
+        state_class: raw.clone(),
+        state_label: raw.clone(),
+        is_closed: true,
+        created_label: raw.clone(),
+        updated_label: raw.clone(),
+        closed_note: Some(raw.clone()),
+        comments: vec![IssueCommentView {
+            author: raw.clone(),
+            author_initial: raw.clone(),
+            body: raw.clone(),
+            created_label: raw.clone(),
+        }],
+        can_modify: true,
+        can_edit: true,
+        edit_url: raw.clone(),
+        state_action: raw.clone(),
+        comment_action: raw.clone(),
+        issues_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&issue, &raw, &escaped, "issue page");
+
+    let issue_form = IssueFormTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        heading: raw.clone(),
+        action_url: raw.clone(),
+        cancel_url: raw.clone(),
+        submit_label: raw.clone(),
+        title_value: raw.clone(),
+        body_value: raw.clone(),
+        error: Some(raw.clone()),
+        issues_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&issue_form, &raw, &escaped, "issue form page");
 
     // Админка: логины, SSH/GPG-ключи, пути репозиториев, URL и ошибки зеркал.
     let gpg_key = GpgKeyInfo {

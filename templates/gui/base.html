@@ -894,6 +894,125 @@
     .auth-form label { display: flex; flex-direction: column; gap: 6px; font-weight: 600; }
     .auth-alt { margin: 16px 0 0; padding: 16px; border: 1px solid var(--border); border-radius: 6px; text-align: center; }
 
+    .issues-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .issue-tabs { display: flex; flex-wrap: wrap; }
+    .issue-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      color: var(--fg);
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+    }
+    .issue-tab:hover { text-decoration: none; border-bottom-color: var(--border); }
+    .issue-tab.active { font-weight: 600; border-bottom-color: #fd8c73; }
+    .issue-list {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .issue-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 12px 14px;
+      border-top: 1px solid var(--border-muted);
+    }
+    .issue-row:first-child { border-top: 0; }
+    .issue-row:hover { background: var(--subtle); }
+    .issue-state-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-top: 5px;
+      flex: 0 0 auto;
+      background: var(--green);
+    }
+    .issue-state-dot.closed { background: var(--danger); }
+    .issue-main { min-width: 0; flex: 1 1 auto; }
+    .issue-title { font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+    .issue-title:hover { color: var(--accent); }
+    .issue-number { color: var(--muted); font-weight: 400; }
+    .issue-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .issue-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 8px;
+      border-radius: 2em;
+      border: 1px solid rgba(31, 136, 61, 0.4);
+      background: #dafbe1;
+      color: #116329;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .issue-badge.closed {
+      border-color: rgba(207, 34, 46, 0.4);
+      background: #ffebe9;
+      color: #82071e;
+    }
+    .issue-meta-line { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+    .issue-card {
+      padding: 14px 16px;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+    .issue-card-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+      font-size: 13px;
+    }
+    .issue-card-date { color: var(--muted); font-size: 12px; }
+    .issue-card-body {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
+    }
+    .issue-comment { background: var(--subtle); }
+    .issue-comments h2, .issue-comment-form h2 {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 24px 0 10px;
+      font-size: 16px;
+    }
+    .issue-comment-form textarea, .issue-form-card input, .issue-form-card textarea {
+      width: 100%;
+      font: inherit;
+      color: var(--fg);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      line-height: 1.5;
+    }
+    .issue-comment-form textarea:focus, .issue-form-card input:focus, .issue-form-card textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(9, 105, 218, 0.15);
+    }
+    .issue-comment-form textarea, .issue-form-card textarea { resize: vertical; }
+    .issue-form-card {
+      padding: 16px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .issue-form-card h1 { margin: 0 0 14px; font-size: 20px; font-weight: 400; }
+    .issue-form .settings-actions { align-items: center; }
+
     @media (max-width: 900px) {
       .profile-layout { grid-template-columns: 1fr; gap: 24px; padding-top: 24px; }
       .avatar { width: 96px; font-size: 36px; }
