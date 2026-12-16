@@ -404,12 +404,54 @@
       color: var(--fg);
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
+    a.commit-meta { color: inherit; min-width: 0; }
+    a.commit-meta:hover { text-decoration: none; }
+    a.commit-meta:hover code { color: var(--accent); }
     .commit-summary {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       max-width: 60ch;
     }
+    .subbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    .commit-list {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .commit-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 16px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border-muted);
+      color: var(--fg);
+    }
+    .commit-row:first-child { border-top: 0; }
+    .commit-row:hover { background: var(--subtle); text-decoration: none; }
+    .commit-row:hover .commit-title { color: var(--accent); }
+    .commit-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .commit-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .commit-sub { color: var(--muted); font-size: 12px; }
+    .commit-hash {
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--subtle);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    .commit-pager { display: flex; justify-content: space-between; margin-top: 14px; }
     .file-list {
       border: 1px solid var(--border);
       border-radius: 6px;

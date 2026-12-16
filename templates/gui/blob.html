@@ -59,13 +59,19 @@
       <span class="branch-chip">{{ branch }}</span>
     {% endif %}
     {% if let Some(id) = head_short_id %}
-      <span class="commit-meta">
+      <a class="commit-meta" href="{{ head_commit_url }}" title="Открыть коммит">
         <code>{{ id }}</code>
         {% if let Some(summary) = head_summary %}
           <span class="commit-summary">{{ summary }}</span>
         {% endif %}
-      </span>
+      </a>
     {% endif %}
+    <div class="subbar-actions">
+      {% if at_commit %}
+        <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}">Файлы по умолчанию</a>
+      {% endif %}
+      <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}/commits">История</a>
+    </div>
   </div>
 
   {% if let Some(content) = content %}

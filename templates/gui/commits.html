@@ -1,0 +1,92 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <span>История коммитов</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ owner }}/{{ repo }}</h1>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if is_owner || is_admin %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    {% if let Some(branch) = default_branch %}
+      <span class="branch-chip">{{ branch }}</span>
+    {% endif %}
+    <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}">Файлы</a>
+  </div>
+
+  {% if empty %}
+    <div class="empty-state">
+      В репозитории пока нет коммитов.
+    </div>
+  {% elif commits.is_empty() %}
+    <div class="empty-state">На этой странице нет коммитов.</div>
+  {% else %}
+    <div class="commit-list">
+      {% for c in commits %}
+        <a class="commit-row" href="{{ c.url }}">
+          <span class="commit-main">
+            <span class="commit-title">
+              {{ c.summary }}
+              {% if c.is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
+            </span>
+            <span class="commit-sub">{{ c.author }} · {{ c.date_label }}</span>
+          </span>
+          <code class="commit-hash">{{ c.short_id }}</code>
+        </a>
+      {% endfor %}
+    </div>
+
+    {% if prev_url.is_some() || next_url.is_some() %}
+      <div class="commit-pager">
+        {% if let Some(url) = prev_url %}
+          <a class="btn btn-sm" href="{{ url }}">← Новее</a>
+        {% endif %}
+        {% if let Some(url) = next_url %}
+          <a class="btn btn-sm" href="{{ url }}">Старее →</a>
+        {% endif %}
+      </div>
+    {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

@@ -328,7 +328,9 @@ const MAX_BLOB_PREVIEW_BYTES: u64 = 512 * 1024;
 pub enum TreeError {
     /// В репозитории нет коммитов (HEAD ещё не указывает на ветку).
     NoHead,
-    /// Запрошенный путь не найден в дереве `HEAD`.
+    /// Запрошенный коммит не найден или идентификатор некорректен.
+    CommitNotFound,
+    /// Запрошенный путь не найден в дереве коммита.
     NotFound,
     /// Запрошенный путь указывает не на каталог.
     NotDirectory,
@@ -338,7 +340,7 @@ pub enum TreeError {
     Other(String),
 }
 
-/// Элемент каталога в дереве `HEAD`.
+/// Элемент каталога в дереве коммита.
 #[derive(Debug, Clone)]
 pub struct TreeEntry {
     pub name: String,
@@ -347,9 +349,11 @@ pub struct TreeEntry {
     pub size: Option<u64>,
 }
 
-/// Краткая информация о коммите `HEAD`.
+/// Краткая информация о коммите.
 #[derive(Debug, Clone)]
 pub struct HeadInfo {
+    /// Полный SHA-1 коммита.
+    pub full_id: String,
     pub short_id: String,
     pub summary: String,
 }
@@ -382,18 +386,67 @@ pub struct BlobView {
     pub branch: Option<String>,
 }
 
+/// Один коммит в списке истории.
+#[derive(Debug, Clone)]
+pub struct CommitSummary {
+    pub id: String,
+    pub short_id: String,
+    pub summary: String,
+    pub author: String,
+    pub date_label: String,
+    pub is_merge: bool,
+}
+
+/// История коммитов ветки по умолчанию (постранично).
+#[derive(Debug)]
+pub struct HistoryView {
+    pub commits: Vec<CommitSummary>,
+    pub branch: Option<String>,
+    pub has_prev: bool,
+    pub has_next: bool,
+}
+
 fn git_error(error: impl std::fmt::Display) -> TreeError {
     TreeError::Other(error.to_string())
 }
 
 fn head_info(commit: &gix::Commit<'_>) -> HeadInfo {
-    let short_id = commit.id.to_string().chars().take(7).collect();
+    let full_id = commit.id.to_string();
+    let short_id = full_id.chars().take(7).collect();
     let summary = commit
         .message_raw_sloppy()
         .lines()
         .next()
         .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
-    HeadInfo { short_id, summary }
+    HeadInfo {
+        full_id,
+        short_id,
+        summary,
+    }
+}
+
+/// Находит коммит по полному/сокращённому SHA или по ветке по умолчанию.
+///
+/// Возвращает `Ok(None)` только для пустого репозитория без явного `rev`.
+fn resolve_commit<'repo>(
+    repo: &'repo gix::Repository,
+    rev: Option<&str>,
+) -> Result<Option<(Option<String>, gix::Commit<'repo>)>, TreeError> {
+    if let Some(rev) = rev {
+        let id = repo
+            .rev_parse_single(rev)
+            .map_err(|_| TreeError::CommitNotFound)?;
+        let commit = repo
+            .find_commit(id.detach())
+            .map_err(|_| TreeError::CommitNotFound)?;
+        return Ok(Some((None, commit)));
+    }
+
+    let Some(branch) = crate::git::default_branch::resolve(repo) else {
+        return Ok(None);
+    };
+    let commit = repo.find_commit(branch.commit_id).map_err(git_error)?;
+    Ok(Some((Some(branch.name), commit)))
 }
 
 fn open_tree_from<'repo>(
@@ -431,8 +484,18 @@ fn lookup_file<'repo>(
 
 /// Читает список файлов и каталогов по пути `components` от корня ветки по умолчанию.
 pub fn tree_view(path: &Path, components: &[String]) -> Result<TreeView, TreeError> {
+    tree_view_at(path, None, components)
+}
+
+/// Читает список файлов и каталогов по пути `components` в указанном коммите
+/// (или в ветке по умолчанию, если `rev` — `None`).
+pub fn tree_view_at(
+    path: &Path,
+    rev: Option<&str>,
+    components: &[String],
+) -> Result<TreeView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let Some((branch, commit)) = default_commit(&repo) else {
+    let Some((branch, commit)) = resolve_commit(&repo, rev)? else {
         return if components.is_empty() {
             Ok(TreeView {
                 entries: Vec::new(),
@@ -482,14 +545,24 @@ pub fn tree_view(path: &Path, components: &[String]) -> Result<TreeView, TreeErr
     Ok(TreeView {
         entries,
         head: Some(head),
-        branch: Some(branch),
+        branch,
     })
 }
 
 /// Читает файл по пути `components` от корня ветки по умолчанию.
 pub fn blob_view(path: &Path, components: &[String]) -> Result<BlobView, TreeError> {
+    blob_view_at(path, None, components)
+}
+
+/// Читает файл по пути `components` в указанном коммите
+/// (или в ветке по умолчанию, если `rev` — `None`).
+pub fn blob_view_at(
+    path: &Path,
+    rev: Option<&str>,
+    components: &[String],
+) -> Result<BlobView, TreeError> {
     let repo = gix::open(path).map_err(git_error)?;
-    let Some((branch, commit)) = default_commit(&repo) else {
+    let Some((branch, commit)) = resolve_commit(&repo, rev)? else {
         return Err(TreeError::NoHead);
     };
     let head = head_info(&commit);
@@ -518,7 +591,90 @@ pub fn blob_view(path: &Path, components: &[String]) -> Result<BlobView, TreeErr
         content,
         is_symlink: kind == EntryKind::Link,
         head: Some(head),
-        branch: Some(branch),
+        branch,
+    })
+}
+
+fn format_commit_date(time: gix::date::Time) -> String {
+    time.format_or_unix(gix::date::time::format::ISO8601)
+}
+
+/// Читает страницу истории коммитов ветки по умолчанию (от новых к старым).
+///
+/// `page` — номер страницы с единицы, `per_page` — размер страницы.
+pub fn history_view(path: &Path, page: usize, per_page: usize) -> Result<HistoryView, TreeError> {
+    let repo = gix::open(path).map_err(git_error)?;
+    let Some(branch) = crate::git::default_branch::resolve(&repo) else {
+        return Ok(HistoryView {
+            commits: Vec::new(),
+            branch: None,
+            has_prev: false,
+            has_next: false,
+        });
+    };
+    if per_page == 0 {
+        return Ok(HistoryView {
+            commits: Vec::new(),
+            branch: Some(branch.name),
+            has_prev: false,
+            has_next: false,
+        });
+    }
+
+    let page = page.max(1);
+    let skip = (page - 1).saturating_mul(per_page);
+    let mut commits = Vec::with_capacity(per_page);
+    let mut skipped = 0_usize;
+    let mut has_next = false;
+
+    let walk = repo
+        .rev_walk([branch.commit_id])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::revision::walk::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .map_err(git_error)?;
+
+    for info in walk {
+        let info = info.map_err(git_error)?;
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
+        if commits.len() == per_page {
+            has_next = true;
+            break;
+        }
+        let commit = info.object().map_err(git_error)?;
+        let author = commit.author().ok();
+        let author_name = author
+            .map(|signature| signature.name.to_str_lossy().trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "неизвестно".to_string());
+        let short_id = commit.id.to_string().chars().take(7).collect();
+        let summary = commit
+            .message_raw_sloppy()
+            .lines()
+            .next()
+            .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
+        let date_label = commit
+            .time()
+            .map_or_else(|_| String::new(), format_commit_date);
+        commits.push(CommitSummary {
+            id: commit.id.to_string(),
+            short_id,
+            summary,
+            author: author_name,
+            date_label,
+            is_merge: commit.parent_ids().count() > 1,
+        });
+    }
+
+    Ok(HistoryView {
+        commits,
+        branch: Some(branch.name),
+        has_prev: page > 1 && skipped > 0,
+        has_next,
     })
 }
 
@@ -669,6 +825,129 @@ mod tests {
                 "TypeScript"
             ]
         );
+    }
+
+    fn write_test_commit(
+        repo: &gix::Repository,
+        message: &str,
+        seconds: i64,
+        parent: Option<gix::ObjectId>,
+        file_name: &str,
+        content: &[u8],
+    ) -> gix::ObjectId {
+        let blob = repo.write_blob(content).unwrap().detach();
+        let mut entries = vec![gix::objs::tree::Entry {
+            mode: EntryKind::Blob.into(),
+            filename: file_name.into(),
+            oid: blob,
+        }];
+        entries.sort();
+        let tree = repo
+            .write_object(&gix::objs::Tree { entries })
+            .unwrap()
+            .detach();
+        let signature = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.com".into(),
+            time: gix::date::Time { seconds, offset: 0 },
+        };
+        repo.write_object(&gix::objs::Commit {
+            tree,
+            parents: parent.into_iter().collect(),
+            author: signature.clone(),
+            committer: signature,
+            encoding: None,
+            message: format!("{message}\n").into(),
+            extra_headers: Vec::new(),
+        })
+        .unwrap()
+        .detach()
+    }
+
+    fn repo_with_history() -> (tempfile::TempDir, gix::ObjectId, gix::ObjectId) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let first = write_test_commit(&repo, "first", 100, None, "file.txt", b"old\n");
+        let second = write_test_commit(&repo, "second", 200, Some(first), "file.txt", b"new\n");
+        repo.reference(
+            "refs/heads/main",
+            second,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        (dir, first, second)
+    }
+
+    #[test]
+    fn history_is_paginated_newest_first() {
+        let (dir, first, second) = repo_with_history();
+
+        let page1 = history_view(dir.path(), 1, 1).unwrap();
+        assert_eq!(page1.branch.as_deref(), Some("main"));
+        assert_eq!(page1.commits.len(), 1);
+        assert_eq!(page1.commits[0].id, second.to_string());
+        assert_eq!(page1.commits[0].summary, "second");
+        assert_eq!(page1.commits[0].author, "Tester");
+        assert_eq!(page1.commits[0].date_label, "1970-01-01 00:03:20 +0000");
+        assert!(!page1.has_prev);
+        assert!(page1.has_next);
+
+        let page2 = history_view(dir.path(), 2, 1).unwrap();
+        assert_eq!(page2.commits.len(), 1);
+        assert_eq!(page2.commits[0].id, first.to_string());
+        assert_eq!(page2.commits[0].summary, "first");
+        assert!(page2.has_prev);
+        assert!(!page2.has_next);
+
+        let page3 = history_view(dir.path(), 3, 1).unwrap();
+        assert!(page3.commits.is_empty());
+        assert!(page3.has_prev);
+        assert!(!page3.has_next);
+    }
+
+    #[test]
+    fn old_commit_tree_and_blob_are_readable() {
+        let (dir, first, _second) = repo_with_history();
+        let old_rev = first.to_string();
+
+        let tree = tree_view_at(dir.path(), Some(&old_rev), &[]).unwrap();
+        assert!(tree.branch.is_none());
+        assert_eq!(tree.head.as_ref().unwrap().full_id, old_rev);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(tree.entries[0].name, "file.txt");
+
+        let blob = blob_view_at(
+            dir.path(),
+            Some(old_rev.get(..7).unwrap()),
+            &["file.txt".to_string()],
+        )
+        .unwrap();
+        match blob.content {
+            BlobContent::Text(text) => assert_eq!(text, "old\n"),
+            other => panic!("unexpected content: {other:?}"),
+        }
+
+        let current = blob_view(dir.path(), &["file.txt".to_string()]).unwrap();
+        match current.content {
+            BlobContent::Text(text) => assert_eq!(text, "new\n"),
+            other => panic!("unexpected content: {other:?}"),
+        }
+
+        let missing = tree_view_at(dir.path(), Some("deadbeef1234"), &[]);
+        assert!(matches!(missing, Err(TreeError::CommitNotFound)));
+    }
+
+    #[test]
+    fn empty_repository_has_empty_history() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init_bare(dir.path()).unwrap();
+        let history = history_view(dir.path(), 1, 50).unwrap();
+        assert!(history.commits.is_empty());
+        assert!(history.branch.is_none());
+        assert!(!history.has_prev);
+        assert!(!history.has_next);
     }
 
     #[test]

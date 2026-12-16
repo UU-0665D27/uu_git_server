@@ -81,6 +81,8 @@ pub struct RepoViewTemplate {
     pub default_branch: Option<String>,
     pub head_short_id: Option<String>,
     pub head_summary: Option<String>,
+    pub head_commit_url: String,
+    pub at_commit: bool,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub parent_url: Option<String>,
     pub entries: Vec<FileEntryView>,
@@ -104,12 +106,45 @@ pub struct BlobTemplate {
     pub default_branch: Option<String>,
     pub head_short_id: Option<String>,
     pub head_summary: Option<String>,
+    pub head_commit_url: String,
+    pub at_commit: bool,
     pub breadcrumbs: Vec<Breadcrumb>,
     pub file_name: String,
     pub size_label: String,
     pub content: Option<String>,
     pub notice: String,
     pub is_symlink: bool,
+    pub http_url: String,
+    pub ssh_url: String,
+}
+
+/// Коммит в списке истории.
+#[derive(Clone)]
+pub struct CommitEntryView {
+    pub short_id: String,
+    pub summary: String,
+    pub author: String,
+    pub date_label: String,
+    pub is_merge: bool,
+    pub url: String,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/commits.html")]
+pub struct CommitsTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub default_branch: Option<String>,
+    pub commits: Vec<CommitEntryView>,
+    pub empty: bool,
+    pub prev_url: Option<String>,
+    pub next_url: Option<String>,
     pub http_url: String,
     pub ssh_url: String,
 }
@@ -342,6 +377,8 @@ mod tests {
             default_branch: Some(payload.to_string()),
             head_short_id: Some(payload.to_string()),
             head_summary: Some(payload.to_string()),
+            head_commit_url: payload.to_string(),
+            at_commit: true,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
                 url: payload.to_string(),
@@ -373,6 +410,8 @@ mod tests {
             default_branch: Some(payload.to_string()),
             head_short_id: Some(payload.to_string()),
             head_summary: Some(payload.to_string()),
+            head_commit_url: payload.to_string(),
+            at_commit: true,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
                 url: payload.to_string(),
@@ -445,6 +484,8 @@ mod tests {
             default_branch: None,
             head_short_id: None,
             head_summary: None,
+            head_commit_url: String::new(),
+            at_commit: false,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
                 url: payload.to_string(),
@@ -476,6 +517,8 @@ mod tests {
             default_branch: None,
             head_short_id: None,
             head_summary: None,
+            head_commit_url: String::new(),
+            at_commit: false,
             breadcrumbs: vec![Breadcrumb {
                 name: payload.to_string(),
                 url: payload.to_string(),
@@ -491,6 +534,40 @@ mod tests {
         .render_or_500();
         assert!(blob.contains(escaped));
         assert!(!blob.contains(payload));
+    }
+
+    #[test]
+    fn commits_template_escapes_history_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+        let commits = CommitsTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: false,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            default_branch: Some(payload.to_string()),
+            commits: vec![CommitEntryView {
+                short_id: payload.to_string(),
+                summary: payload.to_string(),
+                author: payload.to_string(),
+                date_label: payload.to_string(),
+                is_merge: true,
+                url: payload.to_string(),
+            }],
+            empty: false,
+            prev_url: Some(payload.to_string()),
+            next_url: Some(payload.to_string()),
+            http_url: payload.to_string(),
+            ssh_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(commits.contains(escaped));
+        assert!(!commits.contains(payload));
+        assert!(commits.contains("/repo/"));
+        assert!(commits.contains("История коммитов"));
     }
 
     #[test]

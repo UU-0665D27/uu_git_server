@@ -10,12 +10,15 @@ use crate::{
     repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
-        repos::{BlobContent, RepoInfo, TreeError, blob_view, format_size, scan_repos, tree_view},
+        repos::{
+            BlobContent, HeadInfo, RepoInfo, TreeEntry, TreeError, blob_view_at, format_size,
+            history_view, scan_repos, tree_view_at,
+        },
         session_store::MongoSessionStore,
         templates::{
-            AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb,
-            DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView, LoginTemplate,
-            MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
+            AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, CommitEntryView,
+            CommitsTemplate, DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView,
+            LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
             SettingsTemplate, UserSettingsTemplate, format_updated_label,
         },
     },
@@ -76,6 +79,16 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
             post(admin_sync_mirror),
         )
         .route("/repo/{owner}/{repo}", get(repo_view))
+        .route("/repo/{owner}/{repo}/commits", get(repo_commits))
+        .route("/repo/{owner}/{repo}/commit/{rev}", get(repo_commit_view))
+        .route(
+            "/repo/{owner}/{repo}/commit/{rev}/tree/{*path}",
+            get(repo_commit_tree),
+        )
+        .route(
+            "/repo/{owner}/{repo}/commit/{rev}/blob/{*path}",
+            get(repo_commit_blob),
+        )
         .route("/repo/{owner}/{repo}/tree/{*path}", get(repo_tree))
         .route("/repo/{owner}/{repo}/blob/{*path}", get(repo_blob))
         .route("/repo/{owner}/{repo}/settings", get(repo_settings))
@@ -501,6 +514,42 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
+const COMMITS_PER_PAGE: usize = 50;
+const MAX_HISTORY_PAGE: usize = 10_000;
+
+/// Допустимый идентификатор коммита: 7..=40 шестнадцатеричных цифр.
+fn parse_commit_rev(rev: &str) -> Option<&str> {
+    ((7..=40).contains(&rev.len()) && rev.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(rev)
+}
+
+#[derive(Deserialize, Default)]
+struct CommitsQuery {
+    page: Option<String>,
+}
+
+async fn repo_commits(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    Query(query): Query<CommitsQuery>,
+    State(config): State<Config>,
+) -> Response {
+    let page = query
+        .page
+        .as_deref()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, MAX_HISTORY_PAGE);
+    render_repo_commits(
+        &config,
+        &owner,
+        &repo,
+        user.map(|AuthUser(name)| name),
+        page,
+    )
+    .await
+}
+
 async fn repo_view(
     user: Option<AuthUser>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
@@ -512,6 +561,26 @@ async fn repo_view(
         &repo,
         user.map(|AuthUser(name)| name),
         Vec::new(),
+        None,
+    )
+    .await
+}
+
+async fn repo_commit_view(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo, rev)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let Some(rev) = parse_commit_rev(&rev) else {
+        return render_commit_not_found();
+    };
+    render_repo_view(
+        &config,
+        &owner,
+        &repo,
+        user.map(|AuthUser(name)| name),
+        Vec::new(),
+        Some(rev),
     )
     .await
 }
@@ -530,6 +599,29 @@ async fn repo_tree(
         &repo,
         user.map(|AuthUser(name)| name),
         components,
+        None,
+    )
+    .await
+}
+
+async fn repo_commit_tree(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo, rev, path)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let Some(rev) = parse_commit_rev(&rev) else {
+        return render_commit_not_found();
+    };
+    let Some(components) = parse_tree_path(&path) else {
+        return render_path_not_found();
+    };
+    render_repo_view(
+        &config,
+        &owner,
+        &repo,
+        user.map(|AuthUser(name)| name),
+        components,
+        Some(rev),
     )
     .await
 }
@@ -548,8 +640,94 @@ async fn repo_blob(
         &repo,
         user.map(|AuthUser(name)| name),
         components,
+        None,
     )
     .await
+}
+
+async fn repo_commit_blob(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo, rev, path)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let Some(rev) = parse_commit_rev(&rev) else {
+        return render_commit_not_found();
+    };
+    let Some(components) = parse_tree_path(&path) else {
+        return render_path_not_found();
+    };
+    render_repo_blob(
+        &config,
+        &owner,
+        &repo,
+        user.map(|AuthUser(name)| name),
+        components,
+        Some(rev),
+    )
+    .await
+}
+
+fn build_file_entries(
+    entries: &[TreeEntry],
+    owner: &str,
+    repo: &str,
+    components: &[String],
+    rev: Option<&str>,
+) -> Vec<FileEntryView> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut entry_components = components.to_vec();
+            entry_components.push(entry.name.clone());
+            let url = if entry.is_dir {
+                tree_url_at(owner, repo, rev, &entry_components)
+            } else if entry.is_submodule {
+                String::new()
+            } else {
+                blob_url_at(owner, repo, rev, &entry_components)
+            };
+            FileEntryView {
+                name: entry.name.clone(),
+                url,
+                is_dir: entry.is_dir,
+                is_submodule: entry.is_submodule,
+                size_label: entry.size.map_or_else(String::new, format_size),
+            }
+        })
+        .collect()
+}
+
+/// Общие поля навигации по коммитам для страниц файлов.
+struct CommitNavigation {
+    at_commit: bool,
+    link_rev: Option<String>,
+    head_commit_url: String,
+    head_short_id: Option<String>,
+    head_summary: Option<String>,
+}
+
+fn commit_navigation(
+    owner: &str,
+    repo: &str,
+    head: Option<&HeadInfo>,
+    rev: Option<&str>,
+) -> CommitNavigation {
+    let at_commit = rev.is_some();
+    let link_rev = if at_commit {
+        head.map(|head| head.full_id.clone())
+    } else {
+        None
+    };
+    let head_commit_url = head.map_or_else(String::new, |head| {
+        format!("/repo/{owner}/{repo}/commit/{}", head.full_id)
+    });
+    CommitNavigation {
+        at_commit,
+        link_rev,
+        head_commit_url,
+        head_short_id: head.map(|head| head.short_id.clone()),
+        head_summary: head.map(|head| head.summary.clone()),
+    }
 }
 
 async fn render_repo_view(
@@ -558,6 +736,7 @@ async fn render_repo_view(
     repo: &str,
     username: Option<String>,
     components: Vec<String>,
+    rev: Option<&str>,
 ) -> Response {
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
         Ok(metadata) => metadata,
@@ -565,8 +744,9 @@ async fn render_repo_view(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let view = match tree_view(&repo_path, &components) {
+    let view = match tree_view_at(&repo_path, rev, &components) {
         Ok(view) => view,
+        Err(TreeError::CommitNotFound) => return render_commit_not_found(),
         Err(TreeError::NoHead | TreeError::NotFound | TreeError::NotFile) => {
             return render_path_not_found();
         }
@@ -599,37 +779,21 @@ async fn render_repo_view(
     } else {
         "public"
     };
-    let (head_short_id, head_summary) = view.head.as_ref().map_or((None, None), |head| {
-        (Some(head.short_id.clone()), Some(head.summary.clone()))
-    });
+    let CommitNavigation {
+        at_commit,
+        link_rev,
+        head_commit_url,
+        head_short_id,
+        head_summary,
+    } = commit_navigation(owner, repo, view.head.as_ref(), rev);
+    let link_rev = link_rev.as_deref();
     let empty = view.head.is_none();
-    let breadcrumbs = build_breadcrumbs(owner, repo, &components);
+    let breadcrumbs = build_breadcrumbs(owner, repo, link_rev, &components);
     let parent_url = components
         .split_last()
-        .map(|(_, parents)| tree_url(owner, repo, parents));
+        .map(|(_, parents)| tree_url_at(owner, repo, link_rev, parents));
 
-    let entries = view
-        .entries
-        .iter()
-        .map(|entry| {
-            let mut entry_components = components.clone();
-            entry_components.push(entry.name.clone());
-            let url = if entry.is_dir {
-                tree_url(owner, repo, &entry_components)
-            } else if entry.is_submodule {
-                String::new()
-            } else {
-                blob_url(owner, repo, &entry_components)
-            };
-            FileEntryView {
-                name: entry.name.clone(),
-                url,
-                is_dir: entry.is_dir,
-                is_submodule: entry.is_submodule,
-                size_label: entry.size.map_or_else(String::new, format_size),
-            }
-        })
-        .collect();
+    let entries = build_file_entries(&view.entries, owner, repo, &components, link_rev);
     let path = format!("{owner}/{repo}");
 
     Html(
@@ -644,6 +808,8 @@ async fn render_repo_view(
             default_branch,
             head_short_id,
             head_summary,
+            head_commit_url,
+            at_commit,
             breadcrumbs,
             parent_url,
             entries,
@@ -665,6 +831,7 @@ async fn render_repo_blob(
     repo: &str,
     username: Option<String>,
     components: Vec<String>,
+    rev: Option<&str>,
 ) -> Response {
     let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
         Ok(metadata) => metadata,
@@ -672,8 +839,9 @@ async fn render_repo_blob(
     };
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let view = match blob_view(&repo_path, &components) {
+    let view = match blob_view_at(&repo_path, rev, &components) {
         Ok(view) => view,
+        Err(TreeError::CommitNotFound) => return render_commit_not_found(),
         Err(
             TreeError::NoHead | TreeError::NotFound | TreeError::NotDirectory | TreeError::NotFile,
         ) => {
@@ -692,8 +860,16 @@ async fn render_repo_blob(
     let Some(file_name) = components.last().cloned() else {
         return render_path_not_found();
     };
+    let CommitNavigation {
+        at_commit,
+        link_rev,
+        head_commit_url,
+        head_short_id,
+        head_summary,
+    } = commit_navigation(owner, repo, view.head.as_ref(), rev);
+    let link_rev = link_rev.as_deref();
     let parents = &components[..components.len() - 1];
-    let mut breadcrumbs = build_breadcrumbs(owner, repo, parents);
+    let mut breadcrumbs = build_breadcrumbs(owner, repo, link_rev, parents);
     breadcrumbs.push(Breadcrumb {
         name: file_name.clone(),
         url: String::new(),
@@ -726,9 +902,6 @@ async fn render_repo_blob(
     } else {
         "public"
     };
-    let (head_short_id, head_summary) = view.head.as_ref().map_or((None, None), |head| {
-        (Some(head.short_id.clone()), Some(head.summary.clone()))
-    });
     let path = format!("{owner}/{repo}");
 
     Html(
@@ -743,6 +916,8 @@ async fn render_repo_blob(
             default_branch,
             head_short_id,
             head_summary,
+            head_commit_url,
+            at_commit,
             breadcrumbs,
             file_name,
             size_label,
@@ -783,26 +958,43 @@ fn encode_repo_path(components: &[String]) -> String {
         .join("/")
 }
 
-fn tree_url(owner: &str, repo: &str, components: &[String]) -> String {
+fn repo_base_url(owner: &str, repo: &str, rev: Option<&str>) -> String {
+    rev.map_or_else(
+        || format!("/repo/{owner}/{repo}"),
+        |rev| format!("/repo/{owner}/{repo}/commit/{rev}"),
+    )
+}
+
+fn tree_url_at(owner: &str, repo: &str, rev: Option<&str>, components: &[String]) -> String {
+    let base = repo_base_url(owner, repo, rev);
     if components.is_empty() {
-        format!("/repo/{owner}/{repo}")
+        base
     } else {
-        format!("/repo/{owner}/{repo}/tree/{}", encode_repo_path(components))
+        format!("{base}/tree/{}", encode_repo_path(components))
     }
 }
 
-fn blob_url(owner: &str, repo: &str, components: &[String]) -> String {
-    format!("/repo/{owner}/{repo}/blob/{}", encode_repo_path(components))
+fn blob_url_at(owner: &str, repo: &str, rev: Option<&str>, components: &[String]) -> String {
+    format!(
+        "{}/blob/{}",
+        repo_base_url(owner, repo, rev),
+        encode_repo_path(components)
+    )
 }
 
-fn build_breadcrumbs(owner: &str, repo: &str, components: &[String]) -> Vec<Breadcrumb> {
+fn build_breadcrumbs(
+    owner: &str,
+    repo: &str,
+    rev: Option<&str>,
+    components: &[String],
+) -> Vec<Breadcrumb> {
     let mut breadcrumbs = Vec::with_capacity(components.len());
     let mut accumulated = Vec::with_capacity(components.len());
     for component in components {
         accumulated.push(component.clone());
         breadcrumbs.push(Breadcrumb {
             name: component.clone(),
-            url: tree_url(owner, repo, &accumulated),
+            url: tree_url_at(owner, repo, rev, &accumulated),
         });
     }
     breadcrumbs
@@ -818,6 +1010,107 @@ fn render_repo_not_found() -> Response {
 
 fn render_path_not_found() -> Response {
     render_error_page(StatusCode::NOT_FOUND, "Файл не найден", "Path not found")
+}
+
+fn render_commit_not_found() -> Response {
+    render_error_page(
+        StatusCode::NOT_FOUND,
+        "Коммит не найден",
+        "Commit not found",
+    )
+}
+
+async fn render_repo_commits(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: Option<String>,
+    page: usize,
+) -> Response {
+    let metadata = match ensure_read_access(config, owner, repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+
+    let repo_path = config.general.repos_base.join(owner).join(repo);
+    let view = match history_view(&repo_path, page, COMMITS_PER_PAGE) {
+        Ok(view) => view,
+        Err(TreeError::Other(error)) => {
+            warn!("Failed to read history for {owner}/{repo}: {error}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось прочитать историю коммитов",
+            );
+        }
+        Err(_) => {
+            return render_error_page(
+                StatusCode::NOT_FOUND,
+                "Коммит не найден",
+                "Commit not found",
+            );
+        }
+    };
+
+    let is_owner = username.as_deref().is_some_and(|user| user == owner);
+    let admin = match &username {
+        Some(user) => is_admin(user).await,
+        None => false,
+    };
+    let is_private = metadata.visibility == Visibility::Private;
+    let ssh_user = if is_private {
+        username.as_deref().unwrap_or("public")
+    } else {
+        "public"
+    };
+    let empty = view.branch.is_none();
+    let commits = view
+        .commits
+        .into_iter()
+        .map(|commit| CommitEntryView {
+            short_id: commit.short_id,
+            summary: if commit.summary.is_empty() {
+                "(без сообщения)".to_string()
+            } else {
+                commit.summary
+            },
+            author: commit.author,
+            date_label: commit.date_label,
+            is_merge: commit.is_merge,
+            url: format!("/repo/{owner}/{repo}/commit/{}", commit.id),
+        })
+        .collect();
+    let prev_url = view
+        .has_prev
+        .then(|| format!("/repo/{owner}/{repo}/commits?page={}", page - 1));
+    let next_url = view
+        .has_next
+        .then(|| format!("/repo/{owner}/{repo}/commits?page={}", page + 1));
+    let path = format!("{owner}/{repo}");
+
+    Html(
+        CommitsTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: admin,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            is_private,
+            is_owner,
+            default_branch: view.branch,
+            commits,
+            empty,
+            prev_url,
+            next_url,
+            http_url: format!("http://{}:{}/{path}", config.http.host, config.http.port),
+            ssh_url: format!(
+                "ssh://{ssh_user}@{}:{}/{path}",
+                config.ssh.host, config.ssh.port
+            ),
+        }
+        .render_or_500(),
+    )
+    .into_response()
 }
 
 async fn ensure_read_access(
@@ -1913,25 +2206,53 @@ mod tests {
     fn encodes_path_segments_for_urls() {
         let components = vec!["src".to_string(), "a b#c?.rs".to_string()];
         assert_eq!(encode_repo_path(&components), "src/a%20b%23c%3F.rs");
-        assert_eq!(tree_url("alice", "repo", &[]), "/repo/alice/repo");
+        assert_eq!(tree_url_at("alice", "repo", None, &[]), "/repo/alice/repo");
         assert_eq!(
-            tree_url("alice", "repo", &components),
+            tree_url_at("alice", "repo", None, &components),
             "/repo/alice/repo/tree/src/a%20b%23c%3F.rs"
         );
         assert_eq!(
-            blob_url("alice", "repo", &components),
+            blob_url_at("alice", "repo", None, &components),
             "/repo/alice/repo/blob/src/a%20b%23c%3F.rs"
         );
+        assert_eq!(
+            tree_url_at("alice", "repo", Some("abcdef1"), &[]),
+            "/repo/alice/repo/commit/abcdef1"
+        );
+        assert_eq!(
+            blob_url_at("alice", "repo", Some("abcdef1"), &components),
+            "/repo/alice/repo/commit/abcdef1/blob/src/a%20b%23c%3F.rs"
+        );
+    }
+
+    #[test]
+    fn validates_commit_revs() {
+        assert_eq!(parse_commit_rev("abcdef1"), Some("abcdef1"));
+        assert_eq!(
+            parse_commit_rev(&"a".repeat(40)),
+            Some("a".repeat(40).as_str())
+        );
+        assert_eq!(parse_commit_rev("abcdef"), None);
+        assert_eq!(parse_commit_rev("abcdefg"), None);
+        assert_eq!(parse_commit_rev("../HEAD"), None);
+        assert_eq!(parse_commit_rev("HEAD"), None);
     }
 
     #[test]
     fn builds_cumulative_breadcrumbs() {
         let components = vec!["src".to_string(), "web".to_string()];
-        let crumbs = build_breadcrumbs("alice", "repo", &components);
+        let crumbs = build_breadcrumbs("alice", "repo", None, &components);
         assert_eq!(crumbs.len(), 2);
         assert_eq!(crumbs[0].name, "src");
         assert_eq!(crumbs[0].url, "/repo/alice/repo/tree/src");
         assert_eq!(crumbs[1].name, "web");
         assert_eq!(crumbs[1].url, "/repo/alice/repo/tree/src/web");
+
+        let crumbs = build_breadcrumbs("alice", "repo", Some("abcdef1"), &components);
+        assert_eq!(crumbs[0].url, "/repo/alice/repo/commit/abcdef1/tree/src");
+        assert_eq!(
+            crumbs[1].url,
+            "/repo/alice/repo/commit/abcdef1/tree/src/web"
+        );
     }
 }

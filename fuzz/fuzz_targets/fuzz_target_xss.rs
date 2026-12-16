@@ -3,9 +3,10 @@
 use libfuzzer_sys::fuzz_target;
 use std::fmt::Write as _;
 use uu_git_server::web::gui::templates::{
-    AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, DashboardTemplate,
-    ErrorTemplate, FileEntryView, LanguageView, LoginTemplate, MirrorView, RegisterTemplate,
-    RenderOr500, RepoEntry, RepoViewTemplate, SettingsTemplate, UserSettingsTemplate,
+    AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, Breadcrumb, CommitEntryView,
+    CommitsTemplate, DashboardTemplate, ErrorTemplate, FileEntryView, LanguageView,
+    LoginTemplate, MirrorView, RegisterTemplate, RenderOr500, RepoEntry, RepoViewTemplate,
+    SettingsTemplate, UserSettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -166,6 +167,8 @@ fuzz_target!(|data: &[u8]| {
         default_branch: Some(raw.clone()),
         head_short_id: Some(raw.clone()),
         head_summary: Some(raw.clone()),
+        head_commit_url: raw.clone(),
+        at_commit: true,
         breadcrumbs: vec![Breadcrumb {
             name: raw.clone(),
             url: raw.clone(),
@@ -197,6 +200,8 @@ fuzz_target!(|data: &[u8]| {
         default_branch: Some(raw.clone()),
         head_short_id: Some(raw.clone()),
         head_summary: Some(raw.clone()),
+        head_commit_url: raw.clone(),
+        at_commit: true,
         breadcrumbs: vec![Breadcrumb {
             name: raw.clone(),
             url: raw.clone(),
@@ -211,6 +216,33 @@ fuzz_target!(|data: &[u8]| {
     }
     .render_or_500();
     assert_escaped(&blob, &raw, &escaped, "blob page");
+
+    // История коммитов: сообщения, авторы, даты, ссылки.
+    let commits = CommitsTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: false,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        default_branch: Some(raw.clone()),
+        commits: vec![CommitEntryView {
+            short_id: raw.clone(),
+            summary: raw.clone(),
+            author: raw.clone(),
+            date_label: raw.clone(),
+            is_merge: true,
+            url: raw.clone(),
+        }],
+        empty: false,
+        prev_url: Some(raw.clone()),
+        next_url: Some(raw.clone()),
+        http_url: raw.clone(),
+        ssh_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&commits, &raw, &escaped, "commits page");
 
     // Админка: логины, SSH-ключи, пути репозиториев, URL и ошибки зеркал.
     let admin = AdminTemplate {
