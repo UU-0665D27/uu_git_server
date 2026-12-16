@@ -271,6 +271,7 @@ fuzz_target!(|data: &[u8]| {
         commits: vec![CommitEntryView {
             short_id: raw.clone(),
             summary: raw.clone(),
+            full_message: Some(raw.clone()),
             author: raw.clone(),
             date_label: raw.clone(),
             is_merge: true,

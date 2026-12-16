@@ -11,8 +11,8 @@ use crate::{
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
         repos::{
-            BlobContent, BrowseRef, HeadInfo, RepoInfo, TreeEntry, TreeError, blob_view_at,
-            format_size, history_view, scan_repos, tree_view_at,
+            BlobContent, BrowseRef, CommitSummary, HeadInfo, RepoInfo, TreeEntry, TreeError,
+            blob_view_at, format_size, history_view, scan_repos, tree_view_at,
         },
         session_store::MongoSessionStore,
         templates::{
@@ -1208,6 +1208,24 @@ fn render_branch_not_found() -> Response {
     )
 }
 
+fn commit_entry_view(owner: &str, repo: &str, commit: CommitSummary) -> CommitEntryView {
+    let summary = if commit.summary.is_empty() {
+        "(без сообщения)".to_string()
+    } else {
+        commit.summary
+    };
+    let full_message = (!commit.message.is_empty()).then_some(commit.message);
+    CommitEntryView {
+        short_id: commit.short_id,
+        summary,
+        full_message,
+        author: commit.author,
+        date_label: commit.date_label,
+        is_merge: commit.is_merge,
+        url: format!("/repo/{owner}/{repo}/commit/{}", commit.id),
+    }
+}
+
 async fn render_repo_commits(
     config: &Config,
     owner: &str,
@@ -1255,18 +1273,7 @@ async fn render_repo_commits(
     let commits = view
         .commits
         .into_iter()
-        .map(|commit| CommitEntryView {
-            short_id: commit.short_id,
-            summary: if commit.summary.is_empty() {
-                "(без сообщения)".to_string()
-            } else {
-                commit.summary
-            },
-            author: commit.author,
-            date_label: commit.date_label,
-            is_merge: commit.is_merge,
-            url: format!("/repo/{owner}/{repo}/commit/{}", commit.id),
-        })
+        .map(|commit| commit_entry_view(owner, repo, commit))
         .collect();
     let prev_url = view.has_prev.then(|| {
         branch_url(

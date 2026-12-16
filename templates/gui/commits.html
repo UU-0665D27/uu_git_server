@@ -77,16 +77,24 @@
   {% else %}
     <div class="commit-list">
       {% for c in commits %}
-        <a class="commit-row" href="{{ c.url }}">
-          <span class="commit-main">
-            <span class="commit-title">
-              {{ c.summary }}
-              {% if c.is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
-            </span>
-            <span class="commit-sub">{{ c.author }} · {{ c.date_label }}</span>
-          </span>
-          <code class="commit-hash">{{ c.short_id }}</code>
-        </a>
+        <div class="commit-item">
+          <div class="commit-row">
+            <a class="commit-main" href="{{ c.url }}">
+              <span class="commit-title">
+                {{ c.summary }}
+                {% if c.is_merge %}<span class="badge badge-muted">merge</span>{% endif %}
+              </span>
+              <span class="commit-sub">{{ c.author }} · {{ c.date_label }}</span>
+            </a>
+            <a class="commit-hash" href="{{ c.url }}">{{ c.short_id }}</a>
+          </div>
+          {% if let Some(full) = c.full_message %}
+            <details class="commit-message">
+              <summary>Показать весь текст</summary>
+              <pre class="commit-message-text">{{ full }}</pre>
+            </details>
+          {% endif %}
+        </div>
       {% endfor %}
     </div>
 

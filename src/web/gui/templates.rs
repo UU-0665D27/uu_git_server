@@ -135,6 +135,8 @@ pub struct BlobTemplate {
 pub struct CommitEntryView {
     pub short_id: String,
     pub summary: String,
+    /// Дополнительный текст сообщения, который не помещается в строку-заголовок.
+    pub full_message: Option<String>,
     pub author: String,
     pub date_label: String,
     pub is_merge: bool,
@@ -634,6 +636,7 @@ mod tests {
             commits: vec![CommitEntryView {
                 short_id: payload.to_string(),
                 summary: payload.to_string(),
+                full_message: Some(payload.to_string()),
                 author: payload.to_string(),
                 date_label: payload.to_string(),
                 is_merge: true,
@@ -650,6 +653,8 @@ mod tests {
         assert!(!commits.contains(payload));
         assert!(commits.contains("/repo/"));
         assert!(commits.contains("История коммитов"));
+        assert!(commits.contains("<details"));
+        assert!(commits.contains("<summary"));
     }
 
     #[test]

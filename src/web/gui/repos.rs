@@ -406,6 +406,8 @@ pub struct CommitSummary {
     pub id: String,
     pub short_id: String,
     pub summary: String,
+    /// Полное сообщение коммита (без завершающих переводов строк).
+    pub message: String,
     pub author: String,
     pub date_label: String,
     pub is_merge: bool,
@@ -714,8 +716,9 @@ pub fn history_view(
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "неизвестно".to_string());
         let short_id = commit.id.to_string().chars().take(7).collect();
-        let summary = commit
-            .message_raw_sloppy()
+        let raw_message = commit.message_raw_sloppy();
+        let message = raw_message.to_str_lossy().trim_end().to_string();
+        let summary = raw_message
             .lines()
             .next()
             .map_or_else(String::new, |line| line.to_str_lossy().trim().to_string());
@@ -726,6 +729,7 @@ pub fn history_view(
             id: commit.id.to_string(),
             short_id,
             summary,
+            message,
             author: author_name,
             date_label,
             is_merge: commit.parent_ids().count() > 1,
@@ -931,7 +935,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let first = write_test_commit(&repo, "first", 100, None, "file.txt", b"old\n");
-        let second = write_test_commit(&repo, "second", 200, Some(first), "file.txt", b"new\n");
+        let second = write_test_commit(
+            &repo,
+            "second\n\nbody line",
+            200,
+            Some(first),
+            "file.txt",
+            b"new\n",
+        );
         repo.reference(
             "refs/heads/main",
             second,
@@ -952,6 +963,7 @@ mod tests {
         assert_eq!(page1.commits.len(), 1);
         assert_eq!(page1.commits[0].id, second.to_string());
         assert_eq!(page1.commits[0].summary, "second");
+        assert_eq!(page1.commits[0].message, "second\n\nbody line");
         assert_eq!(page1.commits[0].author, "Tester");
         assert_eq!(page1.commits[0].date_label, "1970-01-01 00:03:20 +0000");
         assert!(!page1.has_prev);
@@ -1041,6 +1053,7 @@ mod tests {
         assert_eq!(history.commits.len(), 3);
         assert_eq!(history.commits[0].summary, "dev-only");
         assert_eq!(history.commits[1].summary, "second");
+        assert_eq!(history.commits[1].message, "second\n\nbody line");
         assert_eq!(history.branches.len(), 2);
 
         let default_tree = tree_view(dir.path(), &[]).unwrap();
