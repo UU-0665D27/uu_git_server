@@ -3,6 +3,11 @@
 //! Ключи хранятся в MongoDB как нормализованные ASCII-armored публичные ключи,
 //! а разбор, метаданные и криптографическая проверка выполняются в процессе
 //! через `pgp` (rPGP), без запуска `gpg`/`git`.
+//!
+//! Для OpenPGP/LibrePGP v5 (`GnuPG` 2.4+) используется временный разбор в
+//! подмодуле [`v5`], пока rPGP не поддерживает v5-ключи и подписи.
+
+mod v5;
 
 use crate::auth::User;
 use pgp::{
@@ -50,7 +55,13 @@ pub struct ParsedPublicKey {
     pub armored: String,
     /// Метаданные для отображения.
     pub info: GpgKeyInfo,
-    key: SignedPublicKey,
+    key: ParsedKey,
+}
+
+#[derive(Debug)]
+enum ParsedKey {
+    Rpgp(SignedPublicKey),
+    V5(v5::V5PublicKey),
 }
 
 /// Подпись коммита, извлечённая из объекта коммита.
@@ -107,11 +118,20 @@ pub fn parse_public_key(input: &str) -> Result<ParsedPublicKey, String> {
         return Err("Ожидается один GPG-ключ; вставлено несколько".to_string());
     }
 
+    if let Ok(raw) = v5::dearmor(trimmed)
+        && v5::is_v5_public_key(&raw)
+    {
+        return parse_v5_public_key(&raw);
+    }
+
     let (mut keys, _headers) = SignedPublicKey::from_string_many(trimmed)
         .map_err(|e| format!("Не удалось разобрать GPG-ключ: {e}"))?;
     let key = keys
         .next()
-        .ok_or_else(|| "В armor-блоке нет GPG-ключа".to_string())?
+        .ok_or_else(|| {
+            "В armor-блоке нет поддерживаемого GPG-ключа (возможно, версия ключа не поддерживается)"
+                .to_string()
+        })?
         .map_err(|e| format!("Не удалось разобрать GPG-ключ: {e}"))?;
     if keys.next().is_some() {
         return Err("Ожидается один GPG-ключ; вставлено несколько".to_string());
@@ -123,7 +143,29 @@ pub fn parse_public_key(input: &str) -> Result<ParsedPublicKey, String> {
         .to_armored_string(ArmorOptions::default())
         .map_err(|e| format!("Не удалось нормализовать GPG-ключ: {e}"))?;
     let info = key_info(&key);
-    Ok(ParsedPublicKey { armored, info, key })
+    Ok(ParsedPublicKey {
+        armored,
+        info,
+        key: ParsedKey::Rpgp(key),
+    })
+}
+
+fn parse_v5_public_key(raw: &[u8]) -> Result<ParsedPublicKey, String> {
+    let key = v5::V5PublicKey::parse(raw)?;
+    let fingerprint_hex = key.fingerprint_hex();
+    let info = GpgKeyInfo {
+        fingerprint: format_fingerprint(&fingerprint_hex),
+        fingerprint_hex,
+        user_ids: key.user_ids().to_vec(),
+        algorithm: "Ed448".to_string(),
+        created: format_date(u64::from(key.created())),
+        expires: key.expires().map(format_date),
+    };
+    Ok(ParsedPublicKey {
+        armored: v5::armor_public_key(raw),
+        info,
+        key: ParsedKey::V5(key),
+    })
 }
 
 fn key_info(key: &SignedPublicKey) -> GpgKeyInfo {
@@ -232,7 +274,12 @@ struct TrustedKey {
     owner: String,
     fingerprint: String,
     uid: Option<String>,
-    key: SignedPublicKey,
+    key: ParsedKey,
+}
+
+enum ParsedSignature {
+    Rpgp(DetachedSignature),
+    V5(v5::V5Signature),
 }
 
 impl KeyRing {
@@ -270,12 +317,10 @@ impl KeyRing {
     /// Проверяет detached-подпись коммита по всем сохранённым ключам.
     #[must_use]
     pub fn verify(&self, signature: &CommitSignature) -> SignatureStatus {
-        let (detached, _headers) = match DetachedSignature::from_string(&signature.armor) {
+        let detached = match parse_detached_signature(&signature.armor) {
             Ok(sig) => sig,
             Err(error) => {
-                return SignatureStatus::Invalid {
-                    reason: format!("не удалось разобрать подпись: {error}"),
-                };
+                return SignatureStatus::Invalid { reason: error };
             }
         };
 
@@ -305,7 +350,33 @@ impl KeyRing {
     }
 }
 
-fn verify_against_key(signature: &DetachedSignature, key: &SignedPublicKey, data: &[u8]) -> bool {
+fn parse_detached_signature(armor: &str) -> Result<ParsedSignature, String> {
+    if let Some(result) = v5::try_parse_v5_detached_signature(armor) {
+        let signature = result.map_err(|e| format!("не удалось разобрать подпись: {e}"))?;
+        return Ok(ParsedSignature::V5(signature));
+    }
+    let (detached, _headers) = DetachedSignature::from_string(armor)
+        .map_err(|error| format!("не удалось разобрать подпись: {error}"))?;
+    Ok(ParsedSignature::Rpgp(detached))
+}
+
+fn verify_against_key(signature: &ParsedSignature, key: &ParsedKey, data: &[u8]) -> bool {
+    match (signature, key) {
+        (ParsedSignature::Rpgp(signature), ParsedKey::Rpgp(key)) => {
+            verify_against_rpgp_key(signature, key, data)
+        }
+        (ParsedSignature::V5(signature), ParsedKey::V5(key)) => {
+            key.verify_detached(signature, data)
+        }
+        _ => false,
+    }
+}
+
+fn verify_against_rpgp_key(
+    signature: &DetachedSignature,
+    key: &SignedPublicKey,
+    data: &[u8],
+) -> bool {
     if signature.verify(key, data).is_ok() {
         return true;
     }
@@ -314,16 +385,22 @@ fn verify_against_key(signature: &DetachedSignature, key: &SignedPublicKey, data
         .any(|subkey| signature.verify(subkey, data).is_ok())
 }
 
-fn signature_matches_key(signature: &DetachedSignature, trusted: &TrustedKey) -> bool {
-    let primary_fp = trusted.key.fingerprint();
-    if identity_matches(
-        &signature.signature,
-        &primary_fp,
-        trusted.key.legacy_key_id(),
-    ) {
+fn signature_matches_key(signature: &ParsedSignature, trusted: &TrustedKey) -> bool {
+    match (signature, &trusted.key) {
+        (ParsedSignature::Rpgp(signature), ParsedKey::Rpgp(key)) => {
+            rpgp_signature_matches_key(signature, key)
+        }
+        (ParsedSignature::V5(signature), ParsedKey::V5(key)) => key.matches_issuer(signature),
+        _ => false,
+    }
+}
+
+fn rpgp_signature_matches_key(signature: &DetachedSignature, key: &SignedPublicKey) -> bool {
+    let primary_fp = key.fingerprint();
+    if identity_matches(&signature.signature, &primary_fp, key.legacy_key_id()) {
         return true;
     }
-    trusted.key.public_subkeys.iter().any(|subkey| {
+    key.public_subkeys.iter().any(|subkey| {
         let subkey_fp = subkey.fingerprint();
         identity_matches(&signature.signature, &subkey_fp, subkey.legacy_key_id())
     })
@@ -338,15 +415,23 @@ fn identity_matches(signature: &Signature, fingerprint: &Fingerprint, key_id: Ke
     issuer_ids.contains(&&key_id) || issuer_fps.contains(&fingerprint)
 }
 
-fn signature_signer_label(signature: &DetachedSignature) -> Option<String> {
-    if let Some(fingerprint) = signature.signature.issuer_fingerprint().first() {
-        return Some(format_fingerprint(&fingerprint.to_string()));
+fn signature_signer_label(signature: &ParsedSignature) -> Option<String> {
+    match signature {
+        ParsedSignature::Rpgp(signature) => {
+            if let Some(fingerprint) = signature.signature.issuer_fingerprint().first() {
+                return Some(format_fingerprint(&fingerprint.to_string()));
+            }
+            signature
+                .signature
+                .issuer_key_id()
+                .first()
+                .map(|key_id| key_id.to_string().to_ascii_uppercase())
+        }
+        ParsedSignature::V5(signature) => signature
+            .issuer_fingerprint_hex()
+            .map(|hex| format_fingerprint(&hex))
+            .or_else(|| signature.issuer_key_id_hex()),
     }
-    signature
-        .signature
-        .issuer_key_id()
-        .first()
-        .map(|key_id| key_id.to_string().to_ascii_uppercase())
 }
 
 #[cfg(test)]
@@ -359,6 +444,22 @@ mod tests {
     const SUBKEY_PUBLIC_KEY: &str = include_str!("../tests/fixtures/gpg_subkey_public.asc");
     const SUBKEY_SIGNATURE: &str = include_str!("../tests/fixtures/gpg_subkey_msg.sig");
     const SUBKEY_MESSAGE: &[u8] = b"subkey message\n";
+    const V5_USER_PUBLIC_KEY: &str = include_str!("../tests/fixtures/gpg_v5_user_key.asc");
+    const V5_USER_SUBKEY_SIGNATURE: &str = include_str!("../tests/fixtures/gpg_v5_subkey_msg.sig");
+    const V5_USER_SUBKEY_MESSAGE: &[u8] = b"v5 subkey message\n";
+    const V5_PUBLIC_KEY: &str = include_str!("../tests/fixtures/gpg_v5_key.asc");
+    const V5_SIGNATURE: &str = include_str!("../tests/fixtures/gpg_v5_msg.sig");
+    const V5_MESSAGE: &[u8] = b"hello v5\n";
+
+    fn user_with_key(username: &str, key: String) -> User {
+        User {
+            username: username.to_string(),
+            password_hash: String::new(),
+            public_keys: Vec::new(),
+            gpg_keys: vec![key],
+            is_admin: false,
+        }
+    }
 
     #[test]
     fn parses_public_key_and_extracts_metadata() {
@@ -503,6 +604,129 @@ mod tests {
         let corrupted = ring.verify(&CommitSignature {
             armor: "not a signature".to_string(),
             signed_data: TEST_MESSAGE.to_vec(),
+        });
+        assert!(matches!(corrupted, SignatureStatus::Invalid { .. }));
+    }
+
+    #[test]
+    fn parses_v5_public_key_from_gnupg() {
+        let parsed = parse_public_key(V5_USER_PUBLIC_KEY).unwrap();
+        assert_eq!(
+            parsed.info.fingerprint_hex,
+            "a1263ee230970573e215ccbcd5754bbf639cb9b3e4a5a3e82fa1b02124769f23"
+        );
+        assert_eq!(
+            parsed.info.fingerprint,
+            "A126 3EE2 3097 0573 E215 CCBC D575 4BBF 639C B9B3 E4A5 A3E8 2FA1 B021 2476 9F23"
+        );
+        assert_eq!(parsed.info.user_ids.len(), 6);
+        assert_eq!(
+            parsed.info.user_ids[0],
+            "UU (https://w2g.tv/?r=updnoxxpx3eazorhmp)"
+        );
+        assert_eq!(parsed.info.algorithm, "Ed448");
+        assert_eq!(parsed.info.created, "2026-03-22");
+        assert!(parsed.info.expires.is_none());
+        assert!(parsed.armored.contains(PUBLIC_KEY_MARKER));
+
+        let reparsed = parse_public_key(&parsed.armored).unwrap();
+        assert_eq!(reparsed.info.fingerprint_hex, parsed.info.fingerprint_hex);
+
+        let mut corrupted = V5_USER_PUBLIC_KEY.replacen("mEkF", "mEkG", 1);
+        assert_ne!(corrupted, V5_USER_PUBLIC_KEY);
+        corrupted = corrupted.replace("AytlcQ", "AytlcR");
+        assert!(parse_public_key(&corrupted).is_err());
+    }
+
+    #[test]
+    fn verifies_v5_signature_by_signing_subkey() {
+        let parsed = parse_public_key(V5_USER_PUBLIC_KEY).unwrap();
+        let users = vec![user_with_key("dave", parsed.armored)];
+        let ring = KeyRing::from_users(&users);
+        let status = ring.verify(&CommitSignature {
+            armor: V5_USER_SUBKEY_SIGNATURE.to_string(),
+            signed_data: V5_USER_SUBKEY_MESSAGE.to_vec(),
+        });
+        match status {
+            SignatureStatus::Valid {
+                owner,
+                fingerprint,
+                uid,
+            } => {
+                assert_eq!(owner, "dave");
+                assert_eq!(
+                    fingerprint,
+                    "A126 3EE2 3097 0573 E215 CCBC D575 4BBF 639C B9B3 E4A5 A3E8 2FA1 B021 2476 9F23"
+                );
+                assert_eq!(
+                    uid.as_deref(),
+                    Some("UU (https://w2g.tv/?r=updnoxxpx3eazorhmp)")
+                );
+            }
+            other => panic!("expected valid v5 subkey signature, got {other:?}"),
+        }
+
+        let tampered = ring.verify(&CommitSignature {
+            armor: V5_USER_SUBKEY_SIGNATURE.to_string(),
+            signed_data: b"v5 subkey message changed\n".to_vec(),
+        });
+        assert!(matches!(tampered, SignatureStatus::Invalid { .. }));
+    }
+
+    #[test]
+    fn verifies_v5_ed448_signature() {
+        let parsed = parse_public_key(V5_PUBLIC_KEY).unwrap();
+        assert_eq!(
+            parsed.info.fingerprint_hex,
+            "1a1cc5df096bbafeaa188857db9427ccb0cf44b0b290cdc11548049f55ec632a"
+        );
+        assert_eq!(parsed.info.user_ids, vec!["V5 Test <v5@example.com>"]);
+        assert_eq!(parsed.info.algorithm, "Ed448");
+
+        let users = vec![user_with_key("carol", parsed.armored)];
+        let ring = KeyRing::from_users(&users);
+        let status = ring.verify(&CommitSignature {
+            armor: V5_SIGNATURE.to_string(),
+            signed_data: V5_MESSAGE.to_vec(),
+        });
+        match status {
+            SignatureStatus::Valid {
+                owner,
+                fingerprint,
+                uid,
+            } => {
+                assert_eq!(owner, "carol");
+                assert!(fingerprint.starts_with("1A1C"));
+                assert_eq!(uid.as_deref(), Some("V5 Test <v5@example.com>"));
+            }
+            other => panic!("expected valid v5 signature, got {other:?}"),
+        }
+
+        let tampered = ring.verify(&CommitSignature {
+            armor: V5_SIGNATURE.to_string(),
+            signed_data: b"hello v5 changed\n".to_vec(),
+        });
+        assert!(matches!(tampered, SignatureStatus::Invalid { .. }));
+
+        let unknown = KeyRing::default().verify(&CommitSignature {
+            armor: V5_SIGNATURE.to_string(),
+            signed_data: V5_MESSAGE.to_vec(),
+        });
+        match unknown {
+            SignatureStatus::Unknown { signer } => {
+                assert_eq!(
+                    signer.as_deref(),
+                    Some(
+                        "1A1C C5DF 096B BAFE AA18 8857 DB94 27CC B0CF 44B0 B290 CDC1 1548 049F 55EC 632A"
+                    )
+                );
+            }
+            other => panic!("expected unknown v5 signature, got {other:?}"),
+        }
+
+        let corrupted = ring.verify(&CommitSignature {
+            armor: V5_SIGNATURE.replace("iKkF", "iKkG"),
+            signed_data: V5_MESSAGE.to_vec(),
         });
         assert!(matches!(corrupted, SignatureStatus::Invalid { .. }));
     }
