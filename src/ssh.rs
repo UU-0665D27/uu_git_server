@@ -625,6 +625,7 @@ pub const SYSCALLS: &[&str] = &[
     "setsid",
     "restart_syscall",
     "dup",
+    "lseek",
 ];
 
 #[cfg(test)]
