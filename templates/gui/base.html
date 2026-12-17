@@ -637,7 +637,29 @@
       font-size: 12px;
       white-space: nowrap;
     }
-    .empty-clone { max-width: 520px; margin: 14px auto 0; }
+    .empty-state p { margin: 0 0 10px; }
+    .empty-clone { max-width: 520px; margin: 6px auto 0; }
+    .empty-push-guide {
+      max-width: 620px;
+      margin: 20px auto 0;
+      text-align: left;
+      color: var(--fg);
+    }
+    .empty-push-guide p { margin: 12px 0 6px; }
+    .empty-push-guide .empty-hint { margin-top: 10px; color: var(--muted); font-size: 12px; }
+    .clone-commands {
+      margin: 0;
+      padding: 10px 12px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow-x: auto;
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .clone-commands code { font-family: inherit; }
     .blob-content {
       margin: 0;
       padding: 16px;

@@ -464,11 +464,7 @@ async fn render_dashboard(
             (Some(user), Some(organization)) => organization.role_of(user),
             _ => None,
         };
-        let ssh_user = if metadata.visibility == Visibility::Private {
-            username.as_deref().unwrap_or("public")
-        } else {
-            "public"
-        };
+        let ssh_user = username.as_deref().unwrap_or("public");
         let access_label = dashboard_access_label(username.as_deref(), admin, &info.owner, role);
         for language in &info.languages {
             languages.insert(language.name.to_string());
@@ -1019,11 +1015,7 @@ async fn render_organization_page(
         {
             continue;
         }
-        let ssh_user = if metadata.visibility == Visibility::Private {
-            username.unwrap_or("public")
-        } else {
-            "public"
-        };
+        let ssh_user = username.unwrap_or("public");
         let access_label = dashboard_access_label(username, admin, &info.owner, role);
         repos.push(build_repo_entry(
             info,
@@ -2033,11 +2025,7 @@ async fn load_page_chrome(
         None => false,
     };
     let is_private = metadata.visibility == Visibility::Private;
-    let ssh_user = if is_private {
-        username.unwrap_or("public")
-    } else {
-        "public"
-    };
+    let ssh_user = username.unwrap_or("public");
     RepoPageChrome {
         is_owner,
         admin,
@@ -4354,11 +4342,7 @@ async fn repo_settings(
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
     let default_branch = crate::git::default_branch::name(&repo_path);
     let branches = crate::git::default_branch::local_branches(&repo_path);
-    let ssh_user = if is_private {
-        username.as_str()
-    } else {
-        "public"
-    };
+    let ssh_user = username.as_str();
     let authority = request_authority(&headers, &config);
     let now_ts = now_unix();
     let mirror_view = metadata.mirror.as_ref().map(|mirror| MirrorView {
@@ -6430,6 +6414,10 @@ mod tests {
                 "http://127.0.0.1:10004/alice/repo".to_string(),
                 "ssh://public@127.0.0.1:10005/alice/repo".to_string(),
             )
+        );
+        assert_eq!(
+            clone_urls(&config, &authority, "alice", "repo", "alice").1,
+            "ssh://alice@127.0.0.1:10005/alice/repo"
         );
 
         let mut headers = HeaderMap::new();

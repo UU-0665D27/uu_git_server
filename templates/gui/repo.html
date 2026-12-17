@@ -104,11 +104,35 @@
 
   {% if empty %}
     <div class="empty-state">
-      Репозиторий пока пуст. Запушьте первый коммит, чтобы увидеть файлы:
+      <p>Репозиторий пока пуст. Запушьте первый коммит, чтобы увидеть файлы:</p>
+      <div class="clone-label">HTTP</div>
       <div class="clone-row empty-clone">
         <input type="text" readonly value="git clone {{ http_url }}" aria-label="HTTP clone URL">
         <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
       </div>
+      <div class="clone-label">SSH</div>
+      <div class="clone-row empty-clone">
+        <input type="text" readonly value="git clone {{ ssh_url }}" aria-label="SSH clone URL">
+        <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+      </div>
+      {% if let Some(u) = user %}
+        <div class="empty-push-guide">
+          <p>Вы вошли как <strong>{{ u }}</strong> — SSH-адрес выше уже содержит ваше имя пользователя.</p>
+          <p>Если проект уже есть локально:</p>
+          <pre class="clone-commands"><code>git remote add origin {{ ssh_url }}
+git push -u origin HEAD</code></pre>
+          <p>Для нового проекта:</p>
+          <pre class="clone-commands"><code>git init
+git add .
+git commit -m "Первый коммит"
+git branch -M main
+git remote add origin {{ ssh_url }}
+git push -u origin main</code></pre>
+          <p class="empty-hint">Вместо SSH-адреса можно подставить HTTP-адрес из поля выше. Для SSH заранее добавьте ключ в разделе «Настройки».</p>
+        </div>
+      {% else %}
+        <p>Чтобы загрузить первый коммит, <a href="/login">войдите</a> в аккаунт с правом записи.</p>
+      {% endif %}
     </div>
   {% elif entries.is_empty() %}
     <div class="empty-state">В этом каталоге нет файлов.</div>
