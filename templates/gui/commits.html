@@ -96,7 +96,7 @@
                 <span class="commit-sub">
                   {{ c.author }} · {{ c.date_label }}
                   {% if let Some(sig) = c.signature %}
-                    <span class="badge commit-signature{% if sig.is_valid %} badge-valid{% else if sig.is_unknown %} badge-unknown{% else %} badge-invalid{% endif %}" title="{{ sig.detail }}">{{ sig.label }}</span>
+                    <span class="badge commit-signature{% if sig.is_valid %} badge-valid{% else if sig.is_known_untrusted %} badge-known-untrusted{% else if sig.is_unknown %} badge-unknown{% else %} badge-invalid{% endif %}" title="{{ sig.detail }}">{{ sig.label }}</span>
                   {% endif %}
                 </span>
               </a>

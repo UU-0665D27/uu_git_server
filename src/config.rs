@@ -16,6 +16,25 @@ pub struct Config {
     pub admin: AdminConfig,
     #[serde(default)]
     pub mirror: MirrorGlobalConfig,
+    #[serde(default)]
+    pub gpg: GpgConfig,
+}
+
+/// Настройки поиска GPG-ключей на keyserver'ах.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct GpgConfig {
+    /// Базовые URL keyserver'ов с HKP-совместимым `/pks/lookup`.
+    /// Пустой список отключает внешний поиск ключей.
+    #[serde(default = "default_gpg_keyservers")]
+    pub keyservers: Vec<String>,
+}
+
+impl Default for GpgConfig {
+    fn default() -> Self {
+        Self {
+            keyservers: default_gpg_keyservers(),
+        }
+    }
 }
 
 /// Аккаунт администратора, создаваемый при старте, если его ещё нет.
@@ -163,6 +182,13 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_gpg_keyservers() -> Vec<String> {
+    vec![
+        "https://keys.openpgp.org".to_string(),
+        "https://keyserver.ubuntu.com".to_string(),
+    ]
+}
+
 fn default_mongodb_db() -> String {
     "uu_git_server".to_string()
 }
@@ -237,6 +263,13 @@ mod tests {
         assert_eq!(cfg.mirror.interval_minutes, 60);
         assert_eq!(cfg.mirror.tick_seconds, 30);
         assert!(cfg.mirror.enabled);
+        assert_eq!(
+            cfg.gpg.keyservers,
+            vec![
+                "https://keys.openpgp.org".to_string(),
+                "https://keyserver.ubuntu.com".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -270,6 +303,9 @@ mod tests {
             interval_minutes = 15
             tick_seconds = 5
             enabled = false
+
+            [gpg]
+            keyservers = ["https://keys.example.test", "http://127.0.0.1:11371"]
             "#,
         )
         .unwrap();
@@ -288,6 +324,13 @@ mod tests {
         assert_eq!(cfg.mirror.interval_minutes, 15);
         assert_eq!(cfg.mirror.tick_seconds, 5);
         assert!(!cfg.mirror.enabled);
+        assert_eq!(
+            cfg.gpg.keyservers,
+            vec![
+                "https://keys.example.test".to_string(),
+                "http://127.0.0.1:11371".to_string()
+            ]
+        );
     }
 
     #[test]

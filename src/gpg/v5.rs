@@ -281,6 +281,26 @@ impl V5PublicKey {
                 .iter()
                 .any(|subkey| signature_matches_key_packet(signature, &subkey.key))
     }
+
+    /// Относится ли ключ (или его подключ) к fingerprint/key id из подписи.
+    pub(super) fn matches_signer(&self, fingerprint: Option<&str>, key_id: Option<&str>) -> bool {
+        key_packet_matches_signer(&self.primary, fingerprint, key_id)
+            || self
+                .subkeys
+                .iter()
+                .any(|subkey| key_packet_matches_signer(&subkey.key, fingerprint, key_id))
+    }
+}
+
+fn key_packet_matches_signer(
+    key: &V5KeyPacket,
+    fingerprint: Option<&str>,
+    key_id: Option<&str>,
+) -> bool {
+    let key_fp = hex_lower(&key.fingerprint);
+    let key_id_hex = hex_upper(key.key_id.as_slice());
+    fingerprint.is_some_and(|value| value.eq_ignore_ascii_case(&key_fp))
+        || key_id.is_some_and(|value| value.eq_ignore_ascii_case(&key_id_hex))
 }
 
 impl V5Signature {

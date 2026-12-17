@@ -393,6 +393,7 @@ fuzz_target!(|data: &[u8]| {
             signature: Some(CommitSignatureView {
                 is_valid: true,
                 is_unknown: false,
+                is_known_untrusted: false,
                 label: raw.clone(),
                 detail: raw.clone(),
             }),
@@ -453,6 +454,7 @@ fuzz_target!(|data: &[u8]| {
         signature: Some(CommitSignatureView {
             is_valid: false,
             is_unknown: true,
+            is_known_untrusted: false,
             label: raw.clone(),
             detail: raw.clone(),
         }),

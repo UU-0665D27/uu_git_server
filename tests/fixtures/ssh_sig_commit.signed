@@ -1,0 +1,18 @@
+tree 9c16fd260e891ec40e3850f065f7394dda618e65
+parent 741be8d29b7ed4f9410ff8e70589e93b816f150a
+author Stephen Brennan <stephen.s.brennan@oracle.com> 1797143193 -0800
+committer Alexei Starovoitov <ast@kernel.org> 1797297651 +0000
+
+bpf: Rename sysfs BTF .inline to .extra
+
+The ".inline" BTF may soon contain more data than just inline function
+call sites, so its name should not be so narrow. Rename the sysfs files
+before v7.4 so the userspace interface won't need to change. The rest of
+the renames (kernel config, linked filenames, variable names, etc) will
+be done in bpf-next.
+
+Signed-off-by: Stephen Brennan <stephen.s.brennan@oracle.com>
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Tested-by: Alan Maguire <almagui@kernel.org>
+Reviewed-by: Alan Maguire <almagui@kernel.org>
+Link: https://patch.msgid.link/20261213062634.1865373-1-stephen.s.brennan@oracle.com

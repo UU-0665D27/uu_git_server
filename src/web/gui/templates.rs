@@ -226,11 +226,13 @@ pub struct BlobTemplate {
     pub ssh_url: String,
 }
 
-/// Статус GPG-подписи коммита для списка истории.
+/// Статус GPG/SSH-подписи коммита для списка истории.
 #[derive(Clone)]
 pub struct CommitSignatureView {
     pub is_valid: bool,
     pub is_unknown: bool,
+    /// Ключ найден (на keyserver или внутри SSH-подписи), но не доверен платформе.
+    pub is_known_untrusted: bool,
     pub label: String,
     pub detail: String,
 }
@@ -1103,6 +1105,7 @@ mod tests {
                 signature: Some(CommitSignatureView {
                     is_valid: false,
                     is_unknown: true,
+                    is_known_untrusted: false,
                     label: payload.to_string(),
                     detail: payload.to_string(),
                 }),
@@ -1177,6 +1180,7 @@ mod tests {
             signature: Some(CommitSignatureView {
                 is_valid: true,
                 is_unknown: false,
+                is_known_untrusted: false,
                 label: payload.to_string(),
                 detail: payload.to_string(),
             }),

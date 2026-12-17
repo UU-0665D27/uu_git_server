@@ -7,7 +7,7 @@ use crate::{
     auth::User,
     config::Config,
     git::create_bare_repo::create_bare_repo,
-    gpg::{GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
+    gpg::{CommitSignature, GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
     issues::{
         Issue, IssueComment, IssueManager, IssueState, can_edit_comment_as, can_modify_issue_as,
         parse_comment_id, validate_comment_body, validate_issue_fields,
@@ -2542,18 +2542,49 @@ fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
             CommitSignatureView {
                 is_valid: true,
                 is_unknown: false,
+                is_known_untrusted: false,
                 label: "подпись верна".to_string(),
+                detail,
+            }
+        }
+        SignatureStatus::KnownUntrusted {
+            fingerprint,
+            uid,
+            source,
+        } => {
+            let where_from = if source == "SSH-подпись" {
+                "ключ из SSH-подписи".to_string()
+            } else {
+                format!("ключ найден на {source}")
+            };
+            let detail = uid.map_or_else(
+                || format!("{where_from} · {fingerprint} · ключ не доверен платформе"),
+                |uid| format!("{uid} · {fingerprint} · {where_from} · ключ не доверен платформе"),
+            );
+            CommitSignatureView {
+                is_valid: false,
+                is_unknown: false,
+                is_known_untrusted: true,
+                label: "ключ известен, но не доверен платформе".to_string(),
                 detail,
             }
         }
         SignatureStatus::Unknown { signer } => {
             let detail = signer.map_or_else(
-                || "ключ подписи не найден среди GPG-ключей пользователей".to_string(),
-                |signer| format!("ключ {signer} не найден среди GPG-ключей пользователей"),
+                || {
+                    "ключ подписи не найден среди GPG-ключей пользователей и на keyserver'ах"
+                        .to_string()
+                },
+                |signer| {
+                    format!(
+                        "ключ {signer} не найден среди GPG-ключей пользователей и на keyserver'ах"
+                    )
+                },
             );
             CommitSignatureView {
                 is_valid: false,
                 is_unknown: true,
+                is_known_untrusted: false,
                 label: "подпись неизвестна".to_string(),
                 detail,
             }
@@ -2561,6 +2592,7 @@ fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
         SignatureStatus::Invalid { reason } => CommitSignatureView {
             is_valid: false,
             is_unknown: false,
+            is_known_untrusted: false,
             label: "подпись неверна".to_string(),
             detail: reason,
         },
@@ -2609,6 +2641,59 @@ async fn load_keyring(needs_verification: bool) -> KeyRing {
         Err(e) => {
             warn!("Failed to load GPG keys for commit signature verification: {e}");
             KeyRing::default()
+        }
+    }
+}
+
+const MAX_KEYSERVER_LOOKUPS_PER_PAGE: usize = 8;
+
+/// Подтягивает с keyserver'ов ключи авторов подписей, которых нет среди
+/// сохранённых GPG-ключей пользователей. Найденные ключи помечаются как
+/// известные, но не доверенные платформе.
+async fn enrich_keyring_with_keyservers(
+    config: &Config,
+    keyring: &mut KeyRing,
+    signatures: &[&CommitSignature],
+) {
+    if config.gpg.keyservers.is_empty() {
+        return;
+    }
+    let mut signers = Vec::new();
+    for signature in signatures {
+        let Some(signer) = keyring.unresolved_signer(signature) else {
+            continue;
+        };
+        if !signers.contains(&signer) {
+            signers.push(signer);
+            if signers.len() >= MAX_KEYSERVER_LOOKUPS_PER_PAGE {
+                break;
+            }
+        }
+    }
+    if signers.is_empty() {
+        return;
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for signer in signers {
+        let keyservers = config.gpg.keyservers.clone();
+        tasks.spawn(async move {
+            let fetched = crate::gpg::lookup_key(&keyservers, &signer).await;
+            (signer, fetched)
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((signer, Some(fetched))) => {
+                if !keyring.add_keyserver_key(&fetched.armored, &fetched.source, &signer) {
+                    warn!(
+                        "Fetched GPG key from {} did not match signer or was already known",
+                        fetched.source
+                    );
+                }
+            }
+            Ok((_, None)) => {}
+            Err(error) => warn!("GPG keyserver lookup task failed: {error}"),
         }
     }
 }
@@ -2767,7 +2852,15 @@ async fn render_repo_commits(
     let link_branch = explicit_branch(current_branch.as_deref(), default_branch.as_deref());
     let empty = current_branch.is_none();
     let needs_keyring = view.commits.iter().any(|commit| commit.signature.is_some());
-    let keyring = load_keyring(needs_keyring).await;
+    let mut keyring = load_keyring(needs_keyring).await;
+    if needs_keyring {
+        let signatures: Vec<&CommitSignature> = view
+            .commits
+            .iter()
+            .filter_map(|commit| commit.signature.as_ref())
+            .collect();
+        enrich_keyring_with_keyservers(config, &mut keyring, &signatures).await;
+    }
     let commits = view
         .commits
         .into_iter()
@@ -2875,7 +2968,10 @@ async fn render_commit_diff(
         issues_enabled,
         ..
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
-    let keyring = load_keyring(diff.commit.signature.is_some()).await;
+    let mut keyring = load_keyring(diff.commit.signature.is_some()).await;
+    if let Some(signature) = diff.commit.signature.as_ref() {
+        enrich_keyring_with_keyservers(config, &mut keyring, &[signature]).await;
+    }
     let signature = diff
         .commit
         .signature
@@ -6120,6 +6216,37 @@ async fn admin_sync_mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_known_untrusted_signature_badge() {
+        let view = commit_signature_view(SignatureStatus::KnownUntrusted {
+            fingerprint: "B7D1 25CD 8530 15B6 2989 34D7 3412 B8C3 1C7D F3DF".to_string(),
+            uid: Some("Test User <test@example.com>".to_string()),
+            source: "https://keys.example.test".to_string(),
+        });
+        assert!(view.is_known_untrusted);
+        assert!(!view.is_valid);
+        assert!(!view.is_unknown);
+        assert_eq!(view.label, "ключ известен, но не доверен платформе");
+        assert!(view.detail.contains("Test User <test@example.com>"));
+        assert!(view.detail.contains("https://keys.example.test"));
+        assert!(
+            view.detail
+                .contains("B7D1 25CD 8530 15B6 2989 34D7 3412 B8C3 1C7D F3DF")
+        );
+
+        let ssh = commit_signature_view(SignatureStatus::KnownUntrusted {
+            fingerprint: "SHA256:EYcjltcfKB3+pxRX5ZAOEI6gtJkJOX0l+qT6v22B9+I".to_string(),
+            uid: None,
+            source: "SSH-подпись".to_string(),
+        });
+        assert!(ssh.is_known_untrusted);
+        assert!(ssh.detail.contains("ключ из SSH-подписи"));
+        assert!(
+            ssh.detail
+                .contains("SHA256:EYcjltcfKB3+pxRX5ZAOEI6gtJkJOX0l+qT6v22B9+I")
+        );
+    }
 
     #[test]
     fn validates_mirror_url_and_interval_for_new_mirror() {

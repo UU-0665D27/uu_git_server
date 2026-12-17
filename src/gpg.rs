@@ -7,6 +7,7 @@
 //! Для OpenPGP/LibrePGP v5 (`GnuPG` 2.4+) используется временный разбор в
 //! подмодуле [`v5`], пока rPGP не поддерживает v5-ключи и подписи.
 
+mod keyserver;
 mod v5;
 
 use crate::auth::User;
@@ -16,11 +17,17 @@ use pgp::{
     packet::Signature,
     types::{Fingerprint, KeyDetails, KeyId, Timestamp},
 };
+use ssh_key::{HashAlg, PublicKey as SshPublicKey, SshSig};
+
+pub use keyserver::{FetchedKey, lookup_key};
 
 /// Максимальный размер принимаемого armored-ключа.
 const MAX_KEY_BYTES: usize = 64 * 1024;
 const PUBLIC_KEY_MARKER: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const PUBLIC_KEY_END_MARKER: &str = "-----END PGP PUBLIC KEY BLOCK-----";
 const PRIVATE_KEY_MARKER: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+const SSH_SIGNATURE_MARKER: &str = "-----BEGIN SSH SIGNATURE-----";
+const SSH_SIGNATURE_NAMESPACE: &str = "git";
 
 /// Метаданные публичного GPG-ключа для отображения в интерфейсе.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,45 @@ enum ParsedKey {
     V5(v5::V5PublicKey),
 }
 
+impl ParsedPublicKey {
+    /// Относится ли ключ (сам или его подключ) к указанному отправителю подписи.
+    fn matches_signer(&self, signer: &SignerId) -> bool {
+        match &self.key {
+            ParsedKey::Rpgp(key) => {
+                let primary_fp = key.fingerprint().to_string().to_ascii_lowercase();
+                let primary_key_id = key.legacy_key_id().to_string().to_ascii_uppercase();
+                if signer.matches(&primary_fp, &primary_key_id) {
+                    return true;
+                }
+                key.public_subkeys.iter().any(|subkey| {
+                    let fingerprint = subkey.fingerprint().to_string().to_ascii_lowercase();
+                    let key_id = subkey.legacy_key_id().to_string().to_ascii_uppercase();
+                    signer.matches(&fingerprint, &key_id)
+                })
+            }
+            ParsedKey::V5(key) => {
+                key.matches_signer(signer.fingerprint.as_deref(), signer.key_id.as_deref())
+            }
+        }
+    }
+}
+
+/// Выделяет отдельные armor-блоки публичных ключей из ответа keyserver'а.
+fn public_key_blocks(input: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find(PUBLIC_KEY_MARKER) {
+        let after_start = &rest[start..];
+        let Some(end_offset) = after_start.find(PUBLIC_KEY_END_MARKER) else {
+            break;
+        };
+        let end = end_offset + PUBLIC_KEY_END_MARKER.len();
+        blocks.push(&after_start[..end]);
+        rest = &after_start[end..];
+    }
+    blocks
+}
+
 /// Подпись коммита, извлечённая из объекта коммита.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitSignature {
@@ -71,6 +117,48 @@ pub struct CommitSignature {
     pub armor: String,
     /// Точные байты коммита, покрытые подписью (без строки `gpgsig`).
     pub signed_data: Vec<u8>,
+}
+
+/// Идентификатор ключа, которым сделана подпись.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SignerId {
+    /// Полный fingerprint в нижнем регистре (hex), если он есть в подписи.
+    pub fingerprint: Option<String>,
+    /// Key ID (16 hex-символов, верхний регистр), если он есть в подписи.
+    pub key_id: Option<String>,
+}
+
+impl SignerId {
+    /// Совпадает ли идентификатор с fingerprint/key id конкретного ключа.
+    #[must_use]
+    pub fn matches(&self, fingerprint_hex: &str, key_id: &str) -> bool {
+        self.fingerprint
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(fingerprint_hex))
+            || self
+                .key_id
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(key_id))
+    }
+
+    /// Человекочитаемая метка (formatted fingerprint или key id).
+    #[must_use]
+    pub fn display(&self) -> Option<String> {
+        self.fingerprint
+            .as_deref()
+            .map(format_fingerprint)
+            .or_else(|| self.key_id.clone())
+    }
+
+    /// Значения, по которым можно искать ключ на keyserver.
+    #[must_use]
+    pub fn lookup_terms(&self) -> Vec<&str> {
+        self.fingerprint
+            .as_deref()
+            .into_iter()
+            .chain(self.key_id.as_deref())
+            .collect()
+    }
 }
 
 /// Результат проверки подписи коммита по сохранённым ключам пользователей.
@@ -83,6 +171,16 @@ pub enum SignatureStatus {
         fingerprint: String,
         /// Основной User ID ключа.
         uid: Option<String>,
+    },
+    /// Ключ найден (на keyserver или внутри SSH-подписи) и подпись верна,
+    /// но ключ не добавлен ни одним пользователем и потому не доверен платформе.
+    KnownUntrusted {
+        /// Fingerprint ключа (отформатированный для `OpenPGP` или SHA256 для SSH).
+        fingerprint: String,
+        /// Основной User ID ключа, если он есть.
+        uid: Option<String>,
+        /// Откуда взят ключ: URL keyserver'а или `SSH-подпись`.
+        source: String,
     },
     /// Подпись сделана ключом, которого нет у зарегистрированных пользователей.
     Unknown {
@@ -263,10 +361,12 @@ pub fn format_fingerprint(hex: &str) -> String {
     out
 }
 
-/// Набор доверенных ключей всех пользователей.
+/// Набор доверенных ключей всех пользователей и временных ключей из keyserver'ов.
 #[derive(Debug, Default)]
 pub struct KeyRing {
     keys: Vec<TrustedKey>,
+    untrusted_keys: Vec<UntrustedKey>,
+    ssh_keys: Vec<TrustedSshKey>,
 }
 
 #[derive(Debug)]
@@ -275,6 +375,21 @@ struct TrustedKey {
     fingerprint: String,
     uid: Option<String>,
     key: ParsedKey,
+}
+
+#[derive(Debug)]
+struct UntrustedKey {
+    fingerprint: String,
+    uid: Option<String>,
+    source: String,
+    key: ParsedKey,
+}
+
+#[derive(Debug)]
+struct TrustedSshKey {
+    owner: String,
+    fingerprint: String,
+    key: SshPublicKey,
 }
 
 enum ParsedSignature {
@@ -289,6 +404,7 @@ impl KeyRing {
     #[must_use]
     pub fn from_users(users: &[User]) -> Self {
         let mut keys = Vec::new();
+        let mut ssh_keys = Vec::new();
         for user in users {
             for raw in &user.gpg_keys {
                 match parse_public_key(raw) {
@@ -310,13 +426,92 @@ impl KeyRing {
                     }
                 }
             }
+            for raw in &user.public_keys {
+                match SshPublicKey::from_openssh(raw) {
+                    Ok(key) => ssh_keys.push(TrustedSshKey {
+                        owner: user.username.clone(),
+                        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                        key,
+                    }),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Skipping invalid SSH key for user '{}': {}",
+                            user.username,
+                            error
+                        );
+                    }
+                }
+            }
         }
-        Self { keys }
+        Self {
+            keys,
+            untrusted_keys: Vec::new(),
+            ssh_keys,
+        }
+    }
+
+    /// Добавляет ключ, найденный на keyserver'е, как известный, но не доверенный.
+    ///
+    /// В ответе keyserver'а может быть несколько armor-блоков; берётся тот,
+    /// который относится к отправителю подписи. Возвращает `true`, если ключ
+    /// добавлен.
+    pub fn add_keyserver_key(&mut self, response: &str, source: &str, signer: &SignerId) -> bool {
+        for block in public_key_blocks(response) {
+            let Ok(parsed) = parse_public_key(block) else {
+                continue;
+            };
+            if !parsed.matches_signer(signer) {
+                continue;
+            }
+            let fingerprint = parsed.info.fingerprint.clone();
+            if self.keys.iter().any(|key| key.fingerprint == fingerprint)
+                || self
+                    .untrusted_keys
+                    .iter()
+                    .any(|key| key.fingerprint == fingerprint)
+            {
+                return false;
+            }
+            let uid = parsed.info.primary_uid().map(ToOwned::to_owned);
+            self.untrusted_keys.push(UntrustedKey {
+                fingerprint,
+                uid,
+                source: source.to_string(),
+                key: parsed.key,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Возвращает идентификатор отправителя, которого нет среди известных ключей
+    /// (доверенных или уже подтянутых с keyserver'а), для поиска на keyserver'ах.
+    #[must_use]
+    pub fn unresolved_signer(&self, signature: &CommitSignature) -> Option<SignerId> {
+        if is_ssh_signature(&signature.armor) {
+            return None;
+        }
+        let detached = parse_detached_signature(&signature.armor).ok()?;
+        if self
+            .keys
+            .iter()
+            .any(|trusted| parsed_signature_matches_key(&detached, &trusted.key))
+            || self
+                .untrusted_keys
+                .iter()
+                .any(|untrusted| parsed_signature_matches_key(&detached, &untrusted.key))
+        {
+            return None;
+        }
+        signature_issuer(&detached)
     }
 
     /// Проверяет detached-подпись коммита по всем сохранённым ключам.
     #[must_use]
     pub fn verify(&self, signature: &CommitSignature) -> SignatureStatus {
+        if is_ssh_signature(&signature.armor) {
+            return self.verify_ssh_signature(signature);
+        }
         let detached = match parse_detached_signature(&signature.armor) {
             Ok(sig) => sig,
             Err(error) => {
@@ -326,7 +521,7 @@ impl KeyRing {
 
         let mut issuer_known = false;
         for trusted in &self.keys {
-            if signature_matches_key(&detached, trusted) {
+            if parsed_signature_matches_key(&detached, &trusted.key) {
                 issuer_known = true;
             }
             if verify_against_key(&detached, &trusted.key, &signature.signed_data) {
@@ -334,6 +529,18 @@ impl KeyRing {
                     owner: trusted.owner.clone(),
                     fingerprint: trusted.fingerprint.clone(),
                     uid: trusted.uid.clone(),
+                };
+            }
+        }
+        for untrusted in &self.untrusted_keys {
+            if parsed_signature_matches_key(&detached, &untrusted.key) {
+                issuer_known = true;
+            }
+            if verify_against_key(&detached, &untrusted.key, &signature.signed_data) {
+                return SignatureStatus::KnownUntrusted {
+                    fingerprint: untrusted.fingerprint.clone(),
+                    uid: untrusted.uid.clone(),
+                    source: untrusted.source.clone(),
                 };
             }
         }
@@ -348,6 +555,55 @@ impl KeyRing {
             }
         }
     }
+
+    fn verify_ssh_signature(&self, signature: &CommitSignature) -> SignatureStatus {
+        let parsed = match SshSig::from_pem(signature.armor.trim()) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return SignatureStatus::Invalid {
+                    reason: format!("не удалось разобрать SSH-подпись: {error}"),
+                };
+            }
+        };
+        let embedded = parsed.public_key();
+        if let Some(trusted) = self
+            .ssh_keys
+            .iter()
+            .find(|trusted| trusted.key.key_data() == embedded)
+        {
+            return match trusted.key.verify(
+                SSH_SIGNATURE_NAMESPACE,
+                &signature.signed_data,
+                &parsed,
+            ) {
+                Ok(()) => SignatureStatus::Valid {
+                    owner: trusted.owner.clone(),
+                    fingerprint: trusted.fingerprint.clone(),
+                    uid: None,
+                },
+                Err(error) => SignatureStatus::Invalid {
+                    reason: format!("SSH-подпись не прошла проверку: {error}"),
+                },
+            };
+        }
+
+        let fingerprint = embedded.fingerprint(HashAlg::Sha256).to_string();
+        let public_key = SshPublicKey::from(embedded.clone());
+        match public_key.verify(SSH_SIGNATURE_NAMESPACE, &signature.signed_data, &parsed) {
+            Ok(()) => SignatureStatus::KnownUntrusted {
+                fingerprint,
+                uid: None,
+                source: "SSH-подпись".to_string(),
+            },
+            Err(error) => SignatureStatus::Invalid {
+                reason: format!("SSH-подпись не прошла проверку: {error}"),
+            },
+        }
+    }
+}
+
+fn is_ssh_signature(armor: &str) -> bool {
+    armor.trim_start().starts_with(SSH_SIGNATURE_MARKER)
 }
 
 fn parse_detached_signature(armor: &str) -> Result<ParsedSignature, String> {
@@ -385,8 +641,8 @@ fn verify_against_rpgp_key(
         .any(|subkey| signature.verify(subkey, data).is_ok())
 }
 
-fn signature_matches_key(signature: &ParsedSignature, trusted: &TrustedKey) -> bool {
-    match (signature, &trusted.key) {
+fn parsed_signature_matches_key(signature: &ParsedSignature, key: &ParsedKey) -> bool {
+    match (signature, key) {
         (ParsedSignature::Rpgp(signature), ParsedKey::Rpgp(key)) => {
             rpgp_signature_matches_key(signature, key)
         }
@@ -415,23 +671,36 @@ fn identity_matches(signature: &Signature, fingerprint: &Fingerprint, key_id: Ke
     issuer_ids.contains(&&key_id) || issuer_fps.contains(&fingerprint)
 }
 
-fn signature_signer_label(signature: &ParsedSignature) -> Option<String> {
-    match signature {
-        ParsedSignature::Rpgp(signature) => {
-            if let Some(fingerprint) = signature.signature.issuer_fingerprint().first() {
-                return Some(format_fingerprint(&fingerprint.to_string()));
-            }
+fn signature_issuer(signature: &ParsedSignature) -> Option<SignerId> {
+    let (fingerprint, key_id) = match signature {
+        ParsedSignature::Rpgp(signature) => (
+            signature
+                .signature
+                .issuer_fingerprint()
+                .first()
+                .map(|fingerprint| fingerprint.to_string().to_ascii_lowercase()),
             signature
                 .signature
                 .issuer_key_id()
                 .first()
-                .map(|key_id| key_id.to_string().to_ascii_uppercase())
-        }
-        ParsedSignature::V5(signature) => signature
-            .issuer_fingerprint_hex()
-            .map(|hex| format_fingerprint(&hex))
-            .or_else(|| signature.issuer_key_id_hex()),
+                .map(|key_id| key_id.to_string().to_ascii_uppercase()),
+        ),
+        ParsedSignature::V5(signature) => (
+            signature.issuer_fingerprint_hex(),
+            signature.issuer_key_id_hex(),
+        ),
+    };
+    if fingerprint.is_none() && key_id.is_none() {
+        return None;
     }
+    Some(SignerId {
+        fingerprint,
+        key_id,
+    })
+}
+
+fn signature_signer_label(signature: &ParsedSignature) -> Option<String> {
+    signature_issuer(signature).and_then(|issuer| issuer.display())
 }
 
 #[cfg(test)]
@@ -737,5 +1006,153 @@ mod tests {
             format_fingerprint("b7d125cd853015b6298934d73412b8c31c7df3df"),
             "B7D1 25CD 8530 15B6 2989 34D7 3412 B8C3 1C7D F3DF"
         );
+    }
+
+    const SSH_SIGNATURE: &str = include_str!("../tests/fixtures/ssh_sig_commit.sig");
+    const SSH_SIGNED_DATA: &[u8] = include_bytes!("../tests/fixtures/ssh_sig_commit.signed");
+    const SSH_PUBLIC_KEY: &str = include_str!("../tests/fixtures/ssh_sig_commit.pub");
+
+    #[test]
+    fn verifies_ssh_signature_by_trusted_user_key() {
+        let users = vec![User {
+            username: "eve".to_string(),
+            password_hash: String::new(),
+            public_keys: vec![SSH_PUBLIC_KEY.to_string()],
+            gpg_keys: Vec::new(),
+            is_admin: false,
+        }];
+        let ring = KeyRing::from_users(&users);
+        let signature = CommitSignature {
+            armor: SSH_SIGNATURE.to_string(),
+            signed_data: SSH_SIGNED_DATA.to_vec(),
+        };
+        assert!(ring.unresolved_signer(&signature).is_none());
+        match ring.verify(&signature) {
+            SignatureStatus::Valid {
+                owner,
+                fingerprint,
+                uid,
+            } => {
+                assert_eq!(owner, "eve");
+                assert_eq!(
+                    fingerprint,
+                    "SHA256:EYcjltcfKB3+pxRX5ZAOEI6gtJkJOX0l+qT6v22B9+I"
+                );
+                assert!(uid.is_none());
+            }
+            other => panic!("expected valid SSH signature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn marks_ssh_signature_from_unknown_key_as_known_untrusted() {
+        let ring = KeyRing::default();
+        let signature = CommitSignature {
+            armor: SSH_SIGNATURE.to_string(),
+            signed_data: SSH_SIGNED_DATA.to_vec(),
+        };
+        assert!(ring.unresolved_signer(&signature).is_none());
+        match ring.verify(&signature) {
+            SignatureStatus::KnownUntrusted {
+                fingerprint,
+                uid,
+                source,
+            } => {
+                assert_eq!(
+                    fingerprint,
+                    "SHA256:EYcjltcfKB3+pxRX5ZAOEI6gtJkJOX0l+qT6v22B9+I"
+                );
+                assert!(uid.is_none());
+                assert_eq!(source, "SSH-подпись");
+            }
+            other => panic!("expected known-untrusted SSH signature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_ssh_signature_has_short_reason() {
+        let ring = KeyRing::default();
+        let tampered = ring.verify(&CommitSignature {
+            armor: SSH_SIGNATURE.to_string(),
+            signed_data: b"tampered\n".to_vec(),
+        });
+        match tampered {
+            SignatureStatus::Invalid { reason } => {
+                assert!(reason.starts_with("SSH-подпись не прошла проверку"));
+                assert!(reason.len() < 200);
+            }
+            other => panic!("expected invalid SSH signature, got {other:?}"),
+        }
+        let corrupted = ring.verify(&CommitSignature {
+            armor: "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n".to_string(),
+            signed_data: SSH_SIGNED_DATA.to_vec(),
+        });
+        assert!(matches!(corrupted, SignatureStatus::Invalid { .. }));
+    }
+
+    #[test]
+    fn keyserver_key_marks_signature_as_known_untrusted() {
+        let mut ring = KeyRing::default();
+        let signature = CommitSignature {
+            armor: TEST_SIGNATURE.to_string(),
+            signed_data: TEST_MESSAGE.to_vec(),
+        };
+        let signer = ring.unresolved_signer(&signature).unwrap();
+        assert_eq!(
+            signer.fingerprint.as_deref(),
+            Some("b7d125cd853015b6298934d73412b8c31c7df3df")
+        );
+        assert!(ring.add_keyserver_key(TEST_PUBLIC_KEY, "https://keys.example.test", &signer));
+        assert!(!ring.add_keyserver_key(TEST_PUBLIC_KEY, "https://keys.example.test", &signer));
+        assert!(ring.unresolved_signer(&signature).is_none());
+        match ring.verify(&signature) {
+            SignatureStatus::KnownUntrusted {
+                fingerprint,
+                uid,
+                source,
+            } => {
+                assert_eq!(
+                    fingerprint,
+                    "B7D1 25CD 8530 15B6 2989 34D7 3412 B8C3 1C7D F3DF"
+                );
+                assert_eq!(uid.as_deref(), Some("Test User <test@example.com>"));
+                assert_eq!(source, "https://keys.example.test");
+            }
+            other => panic!("expected known-untrusted signature, got {other:?}"),
+        }
+
+        let tampered = ring.verify(&CommitSignature {
+            armor: TEST_SIGNATURE.to_string(),
+            signed_data: b"hello\n tampered".to_vec(),
+        });
+        assert!(matches!(tampered, SignatureStatus::Invalid { .. }));
+    }
+
+    #[test]
+    fn keyserver_response_selects_matching_armor_block() {
+        let mut ring = KeyRing::default();
+        let signature = CommitSignature {
+            armor: SUBKEY_SIGNATURE.to_string(),
+            signed_data: SUBKEY_MESSAGE.to_vec(),
+        };
+        let signer = ring.unresolved_signer(&signature).unwrap();
+        let response = format!("prefix\n{TEST_PUBLIC_KEY}\nmiddle\n{SUBKEY_PUBLIC_KEY}\nsuffix");
+        assert_eq!(public_key_blocks(&response).len(), 2);
+        assert!(ring.add_keyserver_key(&response, "https://keys.example.test", &signer));
+        match ring.verify(&signature) {
+            SignatureStatus::KnownUntrusted {
+                fingerprint,
+                uid,
+                source,
+            } => {
+                assert_eq!(
+                    fingerprint,
+                    "56B6 3445 7BAC ECD6 FDD6 3986 A522 13E8 EBE8 88B3"
+                );
+                assert_eq!(uid.as_deref(), Some("Sub User <sub@example.com>"));
+                assert_eq!(source, "https://keys.example.test");
+            }
+            other => panic!("expected known-untrusted subkey signature, got {other:?}"),
+        }
     }
 }
