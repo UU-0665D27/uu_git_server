@@ -19,7 +19,7 @@ use pgp::{
 };
 use ssh_key::{HashAlg, PublicKey as SshPublicKey, SshSig};
 
-pub use keyserver::{FetchedKey, lookup_key};
+pub use keyserver::{FetchedKey, load_saved_keys, lookup_key, save_fetched_key};
 
 /// Максимальный размер принимаемого armored-ключа.
 const MAX_KEY_BYTES: usize = 64 * 1024;
@@ -91,6 +91,34 @@ impl ParsedPublicKey {
                 key.matches_signer(signer.fingerprint.as_deref(), signer.key_id.as_deref())
             }
         }
+    }
+
+    /// Идентификаторы ключа и всех его подключей для поиска сохранённого
+    /// keyserver-ключа: fingerprint и key id в нижнем регистре.
+    fn lookup_terms(&self) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        let mut push = |value: String| {
+            let value = value.to_ascii_lowercase();
+            if !terms.contains(&value) {
+                terms.push(value);
+            }
+        };
+        match &self.key {
+            ParsedKey::Rpgp(key) => {
+                push(key.fingerprint().to_string());
+                push(key.legacy_key_id().to_string());
+                for subkey in &key.public_subkeys {
+                    push(subkey.fingerprint().to_string());
+                    push(subkey.legacy_key_id().to_string());
+                }
+            }
+            ParsedKey::V5(key) => {
+                for term in key.lookup_terms() {
+                    push(term);
+                }
+            }
+        }
+        terms
     }
 }
 
@@ -463,25 +491,43 @@ impl KeyRing {
             if !parsed.matches_signer(signer) {
                 continue;
             }
-            let fingerprint = parsed.info.fingerprint.clone();
-            if self.keys.iter().any(|key| key.fingerprint == fingerprint)
-                || self
-                    .untrusted_keys
-                    .iter()
-                    .any(|key| key.fingerprint == fingerprint)
-            {
-                return false;
-            }
-            let uid = parsed.info.primary_uid().map(ToOwned::to_owned);
-            self.untrusted_keys.push(UntrustedKey {
-                fingerprint,
-                uid,
-                source: source.to_string(),
-                key: parsed.key,
-            });
-            return true;
+            return self.push_untrusted_key(parsed, source);
         }
         false
+    }
+
+    /// Добавляет ключ, ранее сохранённый в MongoDB после загрузки с keyserver'а.
+    /// Ключ остаётся недоверенным; уже известные ключи пропускаются.
+    pub fn add_saved_key(&mut self, response: &str, source: &str) -> bool {
+        for block in public_key_blocks(response) {
+            let Ok(parsed) = parse_public_key(block) else {
+                continue;
+            };
+            if self.push_untrusted_key(parsed, source) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_untrusted_key(&mut self, parsed: ParsedPublicKey, source: &str) -> bool {
+        let fingerprint = parsed.info.fingerprint.clone();
+        if self.keys.iter().any(|key| key.fingerprint == fingerprint)
+            || self
+                .untrusted_keys
+                .iter()
+                .any(|key| key.fingerprint == fingerprint)
+        {
+            return false;
+        }
+        let uid = parsed.info.primary_uid().map(ToOwned::to_owned);
+        self.untrusted_keys.push(UntrustedKey {
+            fingerprint,
+            uid,
+            source: source.to_string(),
+            key: parsed.key,
+        });
+        true
     }
 
     /// Возвращает идентификатор отправителя, которого нет среди известных ключей
@@ -1126,6 +1172,45 @@ mod tests {
             signed_data: b"hello\n tampered".to_vec(),
         });
         assert!(matches!(tampered, SignatureStatus::Invalid { .. }));
+    }
+
+    #[test]
+    fn saved_keyserver_key_is_loaded_as_untrusted() {
+        let mut ring = KeyRing::default();
+        let signature = CommitSignature {
+            armor: SUBKEY_SIGNATURE.to_string(),
+            signed_data: SUBKEY_MESSAGE.to_vec(),
+        };
+        assert!(ring.add_saved_key(SUBKEY_PUBLIC_KEY, "https://keys.example.test"));
+        assert!(!ring.add_saved_key(SUBKEY_PUBLIC_KEY, "https://keys.example.test"));
+        assert!(ring.unresolved_signer(&signature).is_none());
+        match ring.verify(&signature) {
+            SignatureStatus::KnownUntrusted {
+                fingerprint,
+                uid,
+                source,
+            } => {
+                assert!(fingerprint.starts_with("56B6 3445"));
+                assert_eq!(uid.as_deref(), Some("Sub User <sub@example.com>"));
+                assert_eq!(source, "https://keys.example.test");
+            }
+            other => panic!("expected known-untrusted saved key signature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collects_lookup_terms_for_primary_and_subkeys() {
+        let parsed = parse_public_key(TEST_PUBLIC_KEY).unwrap();
+        let terms = parsed.lookup_terms();
+        assert!(
+            terms
+                .iter()
+                .any(|term| term == "b7d125cd853015b6298934d73412b8c31c7df3df")
+        );
+        assert!(terms.iter().any(|term| term == "3412b8c31c7df3df"));
+
+        let subkey = parse_public_key(SUBKEY_PUBLIC_KEY).unwrap();
+        assert!(subkey.lookup_terms().len() >= 4);
     }
 
     #[test]

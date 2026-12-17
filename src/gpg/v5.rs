@@ -290,6 +290,20 @@ impl V5PublicKey {
                 .iter()
                 .any(|subkey| key_packet_matches_signer(&subkey.key, fingerprint, key_id))
     }
+
+    /// Fingerprint и key id основного ключа и подключей в нижнем регистре.
+    pub(super) fn lookup_terms(&self) -> Vec<String> {
+        let mut terms = Vec::new();
+        let mut push = |key: &V5KeyPacket| {
+            terms.push(hex_lower(&key.fingerprint));
+            terms.push(hex_lower(&key.key_id));
+        };
+        push(&self.primary);
+        for subkey in &self.subkeys {
+            push(&subkey.key);
+        }
+        terms
+    }
 }
 
 fn key_packet_matches_signer(

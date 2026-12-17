@@ -5,8 +5,12 @@
 //! просмотр истории коммитов. Найденный ключ используется только для проверки
 //! подписи и не считается доверенным платформой.
 
-use super::{PUBLIC_KEY_MARKER, SignerId};
+use super::{PUBLIC_KEY_MARKER, SignerId, parse_public_key, public_key_blocks};
 use curl::easy::Easy;
+use mongodb::{
+    Database,
+    bson::{DateTime, Document, doc},
+};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -14,6 +18,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const KEYSERVER_KEYS_COLLECTION: &str = "gpg_keyserver_keys";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const POSITIVE_TTL: Duration = Duration::from_hours(24);
@@ -64,13 +69,12 @@ fn lookup_key_blocking(keyservers: &[String], signer: &SignerId) -> Option<Fetch
                 CacheLookup::Miss => {}
             }
             match fetch_key(&url) {
-                Ok(Some(armored)) => {
-                    let found = FetchedKey {
-                        armored,
-                        source: server.to_string(),
-                    };
-                    cache_insert(url, Some(found.clone()), POSITIVE_TTL);
-                    return Some(found);
+                Ok(Some(response)) => {
+                    if let Some(found) = select_fetched_key(&response, signer, server) {
+                        cache_insert(url, Some(found.clone()), POSITIVE_TTL);
+                        return Some(found);
+                    }
+                    cache_insert(url, None, NEGATIVE_TTL);
                 }
                 Ok(None) => {
                     cache_insert(url, None, NEGATIVE_TTL);
@@ -82,6 +86,85 @@ fn lookup_key_blocking(keyservers: &[String], signer: &SignerId) -> Option<Fetch
         }
     }
     None
+}
+
+fn select_fetched_key(response: &str, signer: &SignerId, source: &str) -> Option<FetchedKey> {
+    for block in public_key_blocks(response) {
+        let Ok(parsed) = parse_public_key(block) else {
+            continue;
+        };
+        if parsed.matches_signer(signer) {
+            return Some(FetchedKey {
+                armored: parsed.armored,
+                source: source.to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Загружает ранее скачанные с keyserver'ов ключи, подходящие к отправителям.
+pub async fn load_saved_keys(
+    db: &Database,
+    signers: &[SignerId],
+) -> anyhow::Result<Vec<FetchedKey>> {
+    let mut terms: Vec<String> = Vec::new();
+    for signer in signers {
+        for term in signer.lookup_terms() {
+            let term = term.to_ascii_lowercase();
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+    }
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let collection = db.collection::<Document>(KEYSERVER_KEYS_COLLECTION);
+    let mut cursor = collection
+        .find(doc! { "lookup_terms": { "$in": terms } })
+        .await?;
+    let mut keys = Vec::new();
+    while cursor.advance().await? {
+        let document = cursor.deserialize_current()?;
+        let (Ok(armored), Ok(source)) = (document.get_str("armored"), document.get_str("source"))
+        else {
+            warn!("Skipping malformed saved keyserver key document");
+            continue;
+        };
+        keys.push(FetchedKey {
+            armored: armored.to_string(),
+            source: source.to_string(),
+        });
+    }
+    Ok(keys)
+}
+
+/// Сохраняет скачанный с keyserver'а ключ в MongoDB как недоверенный кэш.
+pub async fn save_fetched_key(
+    db: &Database,
+    key: &FetchedKey,
+    signer: &SignerId,
+) -> anyhow::Result<()> {
+    let parsed = public_key_blocks(&key.armored)
+        .into_iter()
+        .filter_map(|block| parse_public_key(block).ok())
+        .find(|parsed| parsed.matches_signer(signer))
+        .ok_or_else(|| anyhow::anyhow!("fetched key does not match signer"))?;
+    let terms = parsed.lookup_terms();
+    let fingerprint = parsed.info.fingerprint_hex.clone();
+    let document = doc! {
+        "_id": &fingerprint,
+        "armored": &parsed.armored,
+        "source": &key.source,
+        "lookup_terms": terms,
+        "fetched_at": DateTime::now(),
+    };
+    db.collection::<Document>(KEYSERVER_KEYS_COLLECTION)
+        .replace_one(doc! { "_id": &fingerprint }, document)
+        .upsert(true)
+        .await?;
+    Ok(())
 }
 
 fn keyserver_url(base: &str, term: &str) -> Option<String> {
@@ -201,6 +284,8 @@ mod tests {
         assert!(keyserver_url("ftp://keys.example.test", "ABCD").is_none());
     }
 
+    const TEST_PUBLIC_KEY: &str = include_str!("../../tests/fixtures/gpg_test_key.asc");
+
     #[test]
     fn fetches_key_from_hkp_server_and_caches_result() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -213,7 +298,7 @@ mod tests {
             request_tx
                 .send(String::from_utf8_lossy(&buffer[..read]).into_owned())
                 .unwrap();
-            let body = format!("{PUBLIC_KEY_MARKER}\n\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----\n");
+            let body = format!("garbage\n{TEST_PUBLIC_KEY}\n");
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/pgp-keys\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -222,15 +307,24 @@ mod tests {
         });
 
         let signer = SignerId {
-            fingerprint: None,
-            key_id: Some("B5690EEEBB952194".to_string()),
+            fingerprint: Some("b7d125cd853015b6298934d73412b8c31c7df3df".to_string()),
+            key_id: None,
         };
         let keyservers = vec![format!("http://{address}")];
         let found = lookup_key_blocking(&keyservers, &signer).unwrap();
         assert_eq!(found.source, format!("http://{address}"));
         assert!(found.armored.contains(PUBLIC_KEY_MARKER));
+        let parsed = parse_public_key(&found.armored).unwrap();
+        assert_eq!(
+            parsed.info.fingerprint_hex,
+            "b7d125cd853015b6298934d73412b8c31c7df3df"
+        );
         let request = request_rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-        assert!(request.contains("GET /pks/lookup?op=get&search=0xB5690EEEBB952194"));
+        assert!(
+            request.contains(
+                "GET /pks/lookup?op=get&search=0xB7D125CD853015B6298934D73412B8C31C7DF3DF"
+            )
+        );
         server.join().unwrap();
 
         // Повторный запрос берётся из кэша и не требует живого сервера.

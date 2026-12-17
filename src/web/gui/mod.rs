@@ -2647,17 +2647,10 @@ async fn load_keyring(needs_verification: bool) -> KeyRing {
 
 const MAX_KEYSERVER_LOOKUPS_PER_PAGE: usize = 8;
 
-/// Подтягивает с keyserver'ов ключи авторов подписей, которых нет среди
-/// сохранённых GPG-ключей пользователей. Найденные ключи помечаются как
-/// известные, но не доверенные платформе.
-async fn enrich_keyring_with_keyservers(
-    config: &Config,
-    keyring: &mut KeyRing,
+fn unresolved_signers(
+    keyring: &KeyRing,
     signatures: &[&CommitSignature],
-) {
-    if config.gpg.keyservers.is_empty() {
-        return;
-    }
+) -> Vec<crate::gpg::SignerId> {
     let mut signers = Vec::new();
     for signature in signatures {
         let Some(signer) = keyring.unresolved_signer(signature) else {
@@ -2670,6 +2663,41 @@ async fn enrich_keyring_with_keyservers(
             }
         }
     }
+    signers
+}
+
+/// Подтягивает ключи авторов подписей, которых нет среди сохранённых
+/// GPG-ключей пользователей: сначала из MongoDB (ранее скачанные с
+/// keyserver'ов), затем с самих keyserver'ов. Найденные ключи помечаются как
+/// известные, но не доверенные платформе, и сохраняются в MongoDB.
+async fn enrich_keyring_with_keyservers(
+    config: &Config,
+    keyring: &mut KeyRing,
+    signatures: &[&CommitSignature],
+) {
+    let signers = unresolved_signers(keyring, signatures);
+    if signers.is_empty() {
+        return;
+    }
+
+    match crate::gpg::load_saved_keys(&crate::db::get(), &signers).await {
+        Ok(saved) => {
+            for key in saved {
+                if !keyring.add_saved_key(&key.armored, &key.source) {
+                    warn!(
+                        "Saved keyserver key from {} is invalid or already known",
+                        key.source
+                    );
+                }
+            }
+        }
+        Err(error) => warn!("Failed to load saved GPG keys from MongoDB: {error}"),
+    }
+
+    if config.gpg.keyservers.is_empty() {
+        return;
+    }
+    let signers = unresolved_signers(keyring, signatures);
     if signers.is_empty() {
         return;
     }
@@ -2685,7 +2713,16 @@ async fn enrich_keyring_with_keyservers(
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok((signer, Some(fetched))) => {
-                if !keyring.add_keyserver_key(&fetched.armored, &fetched.source, &signer) {
+                if keyring.add_keyserver_key(&fetched.armored, &fetched.source, &signer) {
+                    if let Err(error) =
+                        crate::gpg::save_fetched_key(&crate::db::get(), &fetched, &signer).await
+                    {
+                        warn!(
+                            "Failed to save GPG key from {} to MongoDB: {error}",
+                            fetched.source
+                        );
+                    }
+                } else {
                     warn!(
                         "Fetched GPG key from {} did not match signer or was already known",
                         fetched.source
