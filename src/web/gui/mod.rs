@@ -590,9 +590,13 @@ fn build_repo_entry(
 ) -> RepoEntry {
     let path = format!("{}/{}", info.owner, info.repo);
     let (http_url, ssh_url) = clone_urls(config, authority, &info.owner, &info.repo, ssh_user);
+    let (public_http_url, public_ssh_url) =
+        public_clone_urls(config, authority, &info.owner, &info.repo);
     RepoEntry {
         http_url,
         ssh_url,
+        public_http_url,
+        public_ssh_url,
         path,
         is_private: metadata.visibility == Visibility::Private,
         access_label: access_label.to_string(),
@@ -2139,6 +2143,18 @@ fn clone_urls(
     )
 }
 
+/// Публичные адреса клонирования: HTTP без имени пользователя и SSH как
+/// анонимный пользователь `public` (подходит только для чтения публичных
+/// репозиториев).
+fn public_clone_urls(
+    config: &Config,
+    authority: &str,
+    owner: &str,
+    repo: &str,
+) -> (String, String) {
+    clone_urls(config, authority, owner, repo, "public")
+}
+
 fn blob_display(content: BlobContent, size_label: &str) -> (Option<String>, String) {
     match content {
         BlobContent::Text(content) => (Some(content), String::new()),
@@ -2153,6 +2169,7 @@ fn blob_display(content: BlobContent, size_label: &str) -> (Option<String>, Stri
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn render_repo_view(
     ctx: &WebContext<'_>,
     owner: &str,
@@ -2234,6 +2251,7 @@ async fn render_repo_view(
         default_branch.as_deref(),
     );
     let (http_url, ssh_url) = clone_urls(config, authority, owner, repo, &ssh_user);
+    let (public_http_url, public_ssh_url) = public_clone_urls(config, authority, owner, repo);
 
     Html(
         RepoViewTemplate {
@@ -2259,6 +2277,8 @@ async fn render_repo_view(
             empty: view.head.is_none(),
             http_url,
             ssh_url,
+            public_http_url,
+            public_ssh_url,
         }
         .render_or_500(),
     )
@@ -4367,6 +4387,7 @@ async fn repo_settings(
     let message = settings_message(query.saved.as_deref());
     let error = query.err.filter(|message| !message.is_empty());
     let (http_url, ssh_url) = clone_urls(&config, &authority, &owner, &repo, ssh_user);
+    let (public_http_url, public_ssh_url) = public_clone_urls(&config, &authority, &owner, &repo);
     let transfer_users = repository_transfer_targets(&owner).await;
 
     let actions_url = format!("/repo/{owner}/{repo}/settings/actions");
@@ -4384,6 +4405,8 @@ async fn repo_settings(
             transfer_users,
             http_url,
             ssh_url,
+            public_http_url,
+            public_ssh_url,
             message,
             error,
             mirror: mirror_view,
@@ -6418,6 +6441,13 @@ mod tests {
         assert_eq!(
             clone_urls(&config, &authority, "alice", "repo", "alice").1,
             "ssh://alice@127.0.0.1:10005/alice/repo"
+        );
+        assert_eq!(
+            public_clone_urls(&config, &authority, "alice", "repo"),
+            (
+                "http://127.0.0.1:10004/alice/repo".to_string(),
+                "ssh://public@127.0.0.1:10005/alice/repo".to_string(),
+            )
         );
 
         let mut headers = HeaderMap::new();

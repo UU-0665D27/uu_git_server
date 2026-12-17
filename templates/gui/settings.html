@@ -99,6 +99,20 @@
               <input type="text" readonly value="git clone {{ ssh_url }}" aria-label="SSH clone URL">
               <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
             </div>
+            {% if !is_private %}
+              <div class="clone-public">
+                <div class="clone-label">Публичный HTTP</div>
+                <div class="clone-row" style="margin-bottom:8px">
+                  <input type="text" readonly value="git clone {{ public_http_url }}" aria-label="Публичный HTTP clone URL">
+                  <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+                </div>
+                <div class="clone-label">Публичный SSH</div>
+                <div class="clone-row">
+                  <input type="text" readonly value="git clone {{ public_ssh_url }}" aria-label="Публичный SSH clone URL">
+                  <button type="button" class="btn" onclick="copyClone(this)">Копировать</button>
+                </div>
+              </div>
+            {% endif %}
           </div>
         </div>
       </section>

@@ -111,6 +111,8 @@ fuzz_target!(|data: &[u8]| {
         path: raw.clone(),
         http_url: raw.clone(),
         ssh_url: raw.clone(),
+        public_http_url: raw.clone(),
+        public_ssh_url: raw.clone(),
         is_private: false,
         access_label: raw.clone(),
         languages: vec![LanguageView {
@@ -240,6 +242,8 @@ fuzz_target!(|data: &[u8]| {
         transfer_users: vec![raw.clone()],
         http_url: raw.clone(),
         ssh_url: raw.clone(),
+        public_http_url: raw.clone(),
+        public_ssh_url: raw.clone(),
         message: Some(raw.clone()),
         error: Some(raw.clone()),
         mirror: Some(MirrorView {
@@ -315,6 +319,8 @@ fuzz_target!(|data: &[u8]| {
         empty: false,
         http_url: raw.clone(),
         ssh_url: raw.clone(),
+        public_http_url: raw.clone(),
+        public_ssh_url: raw.clone(),
     }
     .render_or_500();
     assert_escaped(&repo_view, &raw, &escaped, "repository page");

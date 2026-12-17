@@ -32,6 +32,10 @@ pub struct RepoEntry {
     pub path: String,
     pub http_url: String,
     pub ssh_url: String,
+    /// Адреса для анонимного (публичного) клонирования через HTTP.
+    pub public_http_url: String,
+    /// Адрес с SSH-пользователем `public` для чтения публичного репозитория.
+    pub public_ssh_url: String,
     pub is_private: bool,
     /// Роль/уровень доступа текущего пользователя в карточке репозитория.
     pub access_label: String,
@@ -193,6 +197,8 @@ pub struct RepoViewTemplate {
     pub empty: bool,
     pub http_url: String,
     pub ssh_url: String,
+    pub public_http_url: String,
+    pub public_ssh_url: String,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -582,6 +588,8 @@ pub struct SettingsTemplate {
     pub transfer_users: Vec<String>,
     pub http_url: String,
     pub ssh_url: String,
+    pub public_http_url: String,
+    pub public_ssh_url: String,
     pub message: Option<String>,
     pub error: Option<String>,
     pub mirror: Option<MirrorView>,
@@ -716,6 +724,8 @@ mod tests {
             path: path.to_string(),
             http_url: path.to_string(),
             ssh_url: path.to_string(),
+            public_http_url: path.to_string(),
+            public_ssh_url: path.to_string(),
             is_private: false,
             access_label: path.to_string(),
             languages: vec![LanguageView {
@@ -813,6 +823,8 @@ mod tests {
             transfer_users: vec![payload.to_string()],
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
+            public_http_url: payload.to_string(),
+            public_ssh_url: payload.to_string(),
             message: Some(payload.to_string()),
             error: None,
             mirror: None,
@@ -881,10 +893,14 @@ mod tests {
             empty: false,
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
+            public_http_url: payload.to_string(),
+            public_ssh_url: payload.to_string(),
         }
         .render_or_500();
         assert!(repo_view.contains(escaped));
         assert!(!repo_view.contains(payload));
+        assert!(repo_view.contains("Публичный HTTP"));
+        assert!(repo_view.contains("Публичный SSH"));
 
         let blob = BlobTemplate {
             user: Some(payload.to_string()),
@@ -963,6 +979,8 @@ mod tests {
             transfer_users: vec![payload.to_string()],
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
+            public_http_url: payload.to_string(),
+            public_ssh_url: payload.to_string(),
             message: None,
             error: None,
             mirror: Some(MirrorView {
@@ -1033,6 +1051,8 @@ mod tests {
             empty: false,
             http_url: payload.to_string(),
             ssh_url: payload.to_string(),
+            public_http_url: payload.to_string(),
+            public_ssh_url: payload.to_string(),
         }
         .render_or_500();
         assert!(repo_view.contains(escaped));
