@@ -168,6 +168,13 @@ pub struct BranchOptionView {
     pub is_current: bool,
 }
 
+/// Ссылка на репозиторий в списке форков или в строке «Forked from».
+#[derive(Clone)]
+pub struct ForkLinkView {
+    pub path: String,
+    pub url: String,
+}
+
 // Флаги отображения намеренно плоские: это модель представления, а не домен.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Template)]
@@ -199,6 +206,31 @@ pub struct RepoViewTemplate {
     pub ssh_url: String,
     pub public_http_url: String,
     pub public_ssh_url: String,
+    /// Ссылка на форму создания форка этого репозитория.
+    pub fork_url: String,
+    /// Форма PR в upstream-репозиторий (для форка, если пользователь вошёл).
+    pub upstream_pull_url: Option<String>,
+    /// Upstream, от которого создан этот форк (если это форк).
+    pub forked_from: Option<ForkLinkView>,
+    /// Доступные зрителю форки этого репозитория.
+    pub forks: Vec<ForkLinkView>,
+}
+
+/// Форма создания форка репозитория.
+#[derive(Template)]
+#[template(path = "gui/fork_form.html")]
+pub struct ForkFormTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub owners: Vec<String>,
+    pub name_value: String,
+    pub action_url: String,
+    pub cancel_url: String,
+    pub error: Option<String>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -618,6 +650,9 @@ pub struct PullTemplate {
     pub is_merged: bool,
     pub source_branch: String,
     pub target_branch: String,
+    /// Репозиторий-источник, если PR открыт из форка/другого репозитория.
+    pub source_repo_label: Option<String>,
+    pub source_repo_url: Option<String>,
     pub created_label: String,
     pub updated_label: String,
     pub closed_note: Option<String>,
@@ -645,8 +680,7 @@ pub struct PullTemplate {
 #[derive(Clone)]
 pub struct PullBranchOptionView {
     pub name: String,
-    pub source_selected: bool,
-    pub target_selected: bool,
+    pub selected: bool,
 }
 
 /// Форма создания или редактирования pull request.
@@ -670,7 +704,11 @@ pub struct PullFormTemplate {
     pub body_value: String,
     pub source_value: String,
     pub target_value: String,
-    pub branches: Vec<PullBranchOptionView>,
+    pub source_owner_value: String,
+    pub source_repo_value: String,
+    pub source_repo_label: Option<String>,
+    pub source_branches: Vec<PullBranchOptionView>,
+    pub target_branches: Vec<PullBranchOptionView>,
     pub error: Option<String>,
     pub pulls_url: String,
     pub files_url: String,
@@ -1006,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn templates_escape_repo_and_blob_values() {
+    fn templates_escape_repo_fork_values() {
         let payload = r#"<script>alert("xss")</script>"#;
         let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
 
@@ -1055,12 +1093,28 @@ mod tests {
             ssh_url: payload.to_string(),
             public_http_url: payload.to_string(),
             public_ssh_url: payload.to_string(),
+            fork_url: payload.to_string(),
+            upstream_pull_url: Some(payload.to_string()),
+            forked_from: Some(ForkLinkView {
+                path: payload.to_string(),
+                url: payload.to_string(),
+            }),
+            forks: vec![ForkLinkView {
+                path: payload.to_string(),
+                url: payload.to_string(),
+            }],
         }
         .render_or_500();
         assert!(repo_view.contains(escaped));
         assert!(!repo_view.contains(payload));
         assert!(repo_view.contains("Публичный HTTP"));
         assert!(repo_view.contains("Публичный SSH"));
+    }
+
+    #[test]
+    fn templates_escape_blob_values() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
 
         let blob = BlobTemplate {
             user: Some(payload.to_string()),
@@ -1213,6 +1267,16 @@ mod tests {
             ssh_url: payload.to_string(),
             public_http_url: payload.to_string(),
             public_ssh_url: payload.to_string(),
+            fork_url: payload.to_string(),
+            upstream_pull_url: Some(payload.to_string()),
+            forked_from: Some(ForkLinkView {
+                path: payload.to_string(),
+                url: payload.to_string(),
+            }),
+            forks: vec![ForkLinkView {
+                path: payload.to_string(),
+                url: payload.to_string(),
+            }],
         }
         .render_or_500();
         assert!(repo_view.contains(escaped));
@@ -1737,6 +1801,30 @@ mod tests {
     }
 
     #[test]
+    fn fork_form_template_escapes_data() {
+        let payload = r#"" autofocus onfocus="alert(1)"#;
+        let escaped = "&#34; autofocus onfocus=&#34;alert(1)";
+        let form = ForkFormTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            owners: vec![payload.to_string()],
+            name_value: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(form.contains(escaped));
+        assert!(!form.contains(payload));
+        assert!(form.contains(r#"name="owner""#));
+        assert!(form.contains(r#"name="name""#));
+    }
+
+    #[test]
     fn pull_template_escapes_data() {
         let payload = r#"<script>alert("xss")</script>"#;
         let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
@@ -1761,6 +1849,8 @@ mod tests {
             is_merged: false,
             source_branch: payload.to_string(),
             target_branch: payload.to_string(),
+            source_repo_label: Some(payload.to_string()),
+            source_repo_url: Some(payload.to_string()),
             created_label: payload.to_string(),
             updated_label: payload.to_string(),
             closed_note: Some(payload.to_string()),
@@ -1833,10 +1923,16 @@ mod tests {
             body_value: payload.to_string(),
             source_value: payload.to_string(),
             target_value: payload.to_string(),
-            branches: vec![PullBranchOptionView {
+            source_owner_value: payload.to_string(),
+            source_repo_value: payload.to_string(),
+            source_repo_label: Some(payload.to_string()),
+            source_branches: vec![PullBranchOptionView {
                 name: payload.to_string(),
-                source_selected: true,
-                target_selected: false,
+                selected: true,
+            }],
+            target_branches: vec![PullBranchOptionView {
+                name: payload.to_string(),
+                selected: false,
             }],
             error: Some(payload.to_string()),
             pulls_url: payload.to_string(),
@@ -1867,7 +1963,11 @@ mod tests {
             body_value: payload.to_string(),
             source_value: payload.to_string(),
             target_value: payload.to_string(),
-            branches: Vec::new(),
+            source_owner_value: "alice".to_string(),
+            source_repo_value: "repo".to_string(),
+            source_repo_label: Some(payload.to_string()),
+            source_branches: Vec::new(),
+            target_branches: Vec::new(),
             error: None,
             pulls_url: "/repo/alice/repo/pulls".to_string(),
             files_url: "/repo/alice/repo".to_string(),

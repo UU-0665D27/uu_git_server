@@ -1,0 +1,71 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      <a class="top-user" href="/settings" title="Настройки пользователя">
+        <span class="mini-avatar">{{ avatar_initial }}</span>
+        {{ user }}
+      </a>
+      {% if is_admin %}
+        <a class="btn btn-sm" href="/admin">Админка</a>
+      {% endif %}
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sm">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <span>Fork</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>Создать форк {{ owner }}/{{ repo }}</h1>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+    </div>
+    <div class="repo-head-actions">
+      <a class="btn" href="{{ cancel_url }}">К репозиторию</a>
+    </div>
+  </div>
+
+  <div class="issue-form-card">
+    <h2>Новый форк</h2>
+    <p class="settings-hint">
+      Форк — это отдельный репозиторий с копией веток и истории исходного
+      репозитория. Видимость наследуется от исходного репозитория; issues и
+      pull requests не копируются.
+    </p>
+    {% if let Some(err) = error %}
+      <div class="flash flash-error">{{ err }}</div>
+    {% endif %}
+    <form class="issue-form" method="post" action="{{ action_url }}" autocomplete="off">
+      <div class="settings-field">
+        <label for="fork-owner">Владелец</label>
+        <select id="fork-owner" class="select" name="owner" required>
+          {% for o in owners %}
+            <option value="{{ o }}">{{ o }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="settings-field">
+        <label for="fork-name">Имя репозитория</label>
+        <input id="fork-name" name="name" type="text" required maxlength="100" value="{{ name_value }}">
+      </div>
+      <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">Создать форк</button>
+        <a class="btn" href="{{ cancel_url }}">Отмена</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

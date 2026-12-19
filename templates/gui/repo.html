@@ -42,8 +42,14 @@
       {% if is_owner %}
         <span class="badge badge-muted">владелец</span>
       {% endif %}
+      {% if let Some(origin) = forked_from %}
+        <span class="badge badge-muted">Forked from <a href="{{ origin.url }}">{{ origin.path }}</a></span>
+      {% endif %}
     </div>
     <div class="repo-head-actions">
+      {% if let Some(_) = user %}
+        <a class="btn" href="{{ fork_url }}">Fork</a>
+      {% endif %}
       {% if is_owner || is_admin %}
         <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
       {% endif %}
@@ -112,10 +118,24 @@
       <a class="btn btn-sm" href="{{ history_url }}">История</a>
       {% if issues_enabled %}
         <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}/issues">Issues</a>
-        <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}/pulls">Pull requests</a>
+      {% endif %}
+      <a class="btn btn-sm" href="/repo/{{ owner }}/{{ repo }}/pulls">Pull requests</a>
+      {% if let Some(url) = upstream_pull_url %}
+        <a class="btn btn-sm" href="{{ url }}">Pull request в upstream</a>
       {% endif %}
     </div>
   </div>
+
+  {% if !forks.is_empty() %}
+    <details class="fork-list">
+      <summary class="btn btn-sm">Форки ({{ forks.len() }})</summary>
+      <div class="fork-list-items">
+        {% for f in forks %}
+          <a href="{{ f.url }}">{{ f.path }}</a>
+        {% endfor %}
+      </div>
+    </details>
+  {% endif %}
 
   {% if empty %}
     <div class="empty-state">

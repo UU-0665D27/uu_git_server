@@ -85,7 +85,7 @@
 
   <div class="issue-meta-line">
     {{ author }} создал {{ created_label }} · обновлён {{ updated_label }}
-    · <code>{{ source_branch }}</code> → <code>{{ target_branch }}</code>
+    · {% if let Some(label) = source_repo_label %}{% if let Some(url) = source_repo_url %}<a href="{{ url }}">{{ label }}</a>{% else %}{{ label }}{% endif %}:{% endif %}<code>{{ source_branch }}</code> → <code>{{ target_branch }}</code>
     {% if let Some(note) = closed_note %} · {{ note }}{% endif %}
     {% if let Some(note) = merged_note %} · {{ note }}{% endif %}
   </div>

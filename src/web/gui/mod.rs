@@ -20,15 +20,17 @@ use crate::{
     },
     pull_requests::{
         PullComment, PullRequest, PullRequestManager, PullState, can_edit_pull_comment_as,
-        can_merge_pull, can_modify_pull_as, validate_pull_branches, validate_pull_comment_body,
+        can_merge_pull, can_modify_pull_as, validate_pull_branches_for, validate_pull_comment_body,
         validate_pull_fields,
     },
-    repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
+    repo_meta::{
+        ForkOrigin, MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility,
+    },
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
         repos::{
             BlobContent, BrowseRef, CommitSummary, HeadInfo, RepoInfo, TreeEntry, TreeError,
-            blob_view_at, format_size, history_view, scan_repos, tree_view_at,
+            TreeView, blob_view_at, format_size, history_view, scan_repos, tree_view_at,
         },
         session_store::MongoSessionStore,
         templates::{
@@ -36,14 +38,15 @@ use crate::{
             BranchOptionView, Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView,
             CommitSignatureView, CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView,
             DiffLineView, DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView,
-            IssueCommentFormTemplate, IssueCommentRevisionView, IssueCommentView, IssueEntryView,
-            IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate, LanguageView,
-            LoginTemplate, MirrorView, OrganizationCardView, OrganizationMemberView,
-            OrganizationSettingsMemberView, OrganizationSettingsTemplate, OrganizationTemplate,
-            OrganizationsTemplate, PullBranchOptionView, PullCommentFormTemplate, PullEntryView,
-            PullFormTemplate, PullTabView, PullTemplate, PullsTemplate, RegisterTemplate,
-            RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate, SettingsTemplate,
-            UpstreamBranchView, UserSettingsTemplate, format_time_label, format_updated_label,
+            ForkFormTemplate, ForkLinkView, IssueCommentFormTemplate, IssueCommentRevisionView,
+            IssueCommentView, IssueEntryView, IssueFormTemplate, IssueTabView, IssueTemplate,
+            IssuesTemplate, LanguageView, LoginTemplate, MirrorView, OrganizationCardView,
+            OrganizationMemberView, OrganizationSettingsMemberView, OrganizationSettingsTemplate,
+            OrganizationTemplate, OrganizationsTemplate, PullBranchOptionView,
+            PullCommentFormTemplate, PullEntryView, PullFormTemplate, PullTabView, PullTemplate,
+            PullsTemplate, RegisterTemplate, RenderOr500, RepoActionView, RepoEntry,
+            RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
+            format_time_label, format_updated_label,
         },
     },
 };
@@ -108,6 +111,10 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         )
         .route("/repo/{owner}/{repo}/tree/{*path}", get(repo_tree))
         .route("/repo/{owner}/{repo}/blob/{*path}", get(repo_blob))
+        .route(
+            "/repo/{owner}/{repo}/fork",
+            get(fork_form).post(fork_submit),
+        )
         .route("/repo/{owner}/{repo}/settings", get(repo_settings))
         .route(
             "/repo/{owner}/{repo}/settings/actions",
@@ -735,6 +742,209 @@ async fn create_repo(
     }
 
     Redirect::to("/").into_response()
+}
+
+async fn fork_owner_choices(username: &str) -> Vec<String> {
+    let admin = is_admin(username).await;
+    let mut owners = vec![username.to_string()];
+    for organization in load_all_organizations().await {
+        if (admin || organization.is_member(username))
+            && !owners.iter().any(|existing| existing == &organization.name)
+        {
+            owners.push(organization.name);
+        }
+    }
+    owners
+}
+
+async fn fork_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let metadata = match ensure_read_access(&config, &owner, &repo, Some(&username)).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let owners = fork_owner_choices(&username).await;
+    let admin = is_admin(&username).await;
+    let template = ForkFormTemplate {
+        user: username.clone(),
+        avatar_initial: avatar_initial(Some(&username)),
+        is_admin: admin,
+        owner: owner.clone(),
+        repo: repo.clone(),
+        is_private: metadata.visibility == Visibility::Private,
+        owners,
+        name_value: repo.clone(),
+        action_url: format!("/repo/{owner}/{repo}/fork"),
+        cancel_url: format!("/repo/{owner}/{repo}"),
+        error: None,
+    };
+    Html(template.render_or_500()).into_response()
+}
+
+async fn resolve_fork_destination(
+    config: &Config,
+    metadata_mgr: &RepositoryMetadataManager,
+    username: &str,
+    admin: bool,
+    raw_owner: &str,
+    name: &str,
+) -> Result<String, (String, StatusCode)> {
+    let target_owner = if raw_owner == username {
+        username.to_string()
+    } else {
+        match OrganizationManager::new(crate::db::get())
+            .load(raw_owner)
+            .await
+        {
+            Ok(Some(organization)) if admin || organization.is_member(username) => {
+                organization.name
+            }
+            Ok(Some(_)) => {
+                return Err((
+                    "Можно создать форк только от своего имени или от имени организации, где вы состоите"
+                        .to_string(),
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            Ok(None) => {
+                return Err(("Владелец не найден".to_string(), StatusCode::BAD_REQUEST));
+            }
+            Err(error) => {
+                warn!("Failed to load fork owner '{raw_owner}': {error}");
+                return Err((
+                    "Не удалось проверить владельца".to_string(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ));
+            }
+        }
+    };
+
+    if !is_valid_username(&target_owner) || target_owner == "public" {
+        return Err((
+            "Недопустимое имя владельца форка".to_string(),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+
+    if repo_exists(config, &target_owner, name) {
+        return Err((
+            format!("У владельца {target_owner} уже есть репозиторий с именем {name}"),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    match metadata_mgr.has_metadata(&target_owner, name).await {
+        Ok(false) => Ok(target_owner),
+        Ok(true) => Err((
+            format!("У владельца {target_owner} уже есть репозиторий с именем {name}"),
+            StatusCode::BAD_REQUEST,
+        )),
+        Err(error) => {
+            warn!("Failed to check fork destination {target_owner}/{name}: {error}");
+            Err((
+                "Не удалось проверить метаданные нового репозитория".to_string(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ))
+        }
+    }
+}
+
+async fn fork_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<CreateRepoForm>,
+) -> Response {
+    // Создание форка атомарно с проверкой источника/назначения и записью
+    // метаданных относительно переноса, удаления и синхронизации зеркал.
+    let _guard = mirror::MIRROR_LOCK.lock().await;
+    let metadata = match ensure_read_access(&config, &owner, &repo, Some(&username)).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let admin = is_admin(&username).await;
+    let name = form.name.trim();
+    let raw_owner = form
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&username);
+    let owners = fork_owner_choices(&username).await;
+
+    let fail = |message: String, status: StatusCode| -> Response {
+        let template = ForkFormTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(Some(&username)),
+            is_admin: admin,
+            owner: owner.clone(),
+            repo: repo.clone(),
+            is_private: metadata.visibility == Visibility::Private,
+            owners: owners.clone(),
+            name_value: name.to_string(),
+            action_url: format!("/repo/{owner}/{repo}/fork"),
+            cancel_url: format!("/repo/{owner}/{repo}"),
+            error: Some(message),
+        };
+        (status, Html(template.render_or_500())).into_response()
+    };
+
+    if let Err(message) = validate_repo_name(name) {
+        return fail(message.to_string(), StatusCode::BAD_REQUEST);
+    }
+
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let target_owner =
+        match resolve_fork_destination(&config, &metadata_mgr, &username, admin, raw_owner, name)
+            .await
+        {
+            Ok(owner) => owner,
+            Err((message, status)) => return fail(message, status),
+        };
+
+    let fork_path = match crate::git::fork::fork_repository(
+        &config.general.repos_base,
+        &owner,
+        &repo,
+        &target_owner,
+        name,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            warn!("Failed to create fork {target_owner}/{name} from {owner}/{repo}: {error}");
+            return fail(
+                format!("Не удалось создать форк: {error}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
+    };
+    let origin = ForkOrigin {
+        owner: owner.clone(),
+        repo: repo.clone(),
+    };
+    if let Err(error) = metadata_mgr
+        .set_fork_metadata(&target_owner, name, metadata.visibility, &origin)
+        .await
+    {
+        warn!("Failed to save fork metadata for {target_owner}/{name}: {error}");
+        if let Err(cleanup_error) = std::fs::remove_dir_all(&fork_path) {
+            warn!(
+                "Failed to clean up {} after fork metadata error: {cleanup_error}",
+                fork_path.display()
+            );
+        }
+        if let Err(cleanup_error) = metadata_mgr.delete_metadata(&target_owner, name).await {
+            warn!("Failed to clean up metadata for {target_owner}/{name}: {cleanup_error}");
+        }
+        return fail(
+            "Не удалось сохранить метаданные форка".to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+    info!("Created fork {target_owner}/{name} from {owner}/{repo}");
+    Redirect::to(&format!("/repo/{target_owner}/{name}")).into_response()
 }
 
 fn create_repo_directory(config: &Config, owner: &str, name: &str) -> Result<(), String> {
@@ -2211,6 +2421,123 @@ fn blob_display(content: BlobContent, size_label: &str) -> (Option<String>, Stri
 }
 
 #[allow(clippy::too_many_lines)]
+async fn load_fork_links(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    fork_of: Option<&ForkOrigin>,
+    username: Option<&str>,
+) -> (Option<ForkLinkView>, Vec<ForkLinkView>) {
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let origin = if let Some(origin) = fork_of
+        && repo_exists(config, &origin.owner, &origin.repo)
+    {
+        match metadata_mgr.get_metadata(&origin.owner, &origin.repo).await {
+            Ok(metadata)
+                if metadata_mgr
+                    .metadata_access_allowed(&metadata, &origin.owner, username)
+                    .await =>
+            {
+                Some(ForkLinkView {
+                    path: format!("{}/{}", origin.owner, origin.repo),
+                    url: format!("/repo/{}/{}", origin.owner, origin.repo),
+                })
+            }
+            Ok(_) => None,
+            Err(error) => {
+                warn!(
+                    "Failed to load metadata for upstream {}/{}: {error}",
+                    origin.owner, origin.repo
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let candidates = match metadata_mgr.list_forks(owner, repo).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            warn!("Failed to list forks for {owner}/{repo}: {error}");
+            Vec::new()
+        }
+    };
+    let mut forks = Vec::new();
+    for (fork_owner, fork_repo) in candidates {
+        if !repo_exists(config, &fork_owner, &fork_repo) {
+            continue;
+        }
+        let metadata = match metadata_mgr.get_metadata(&fork_owner, &fork_repo).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                warn!("Failed to load metadata for fork {fork_owner}/{fork_repo}: {error}");
+                continue;
+            }
+        };
+        if metadata_mgr
+            .metadata_access_allowed(&metadata, &fork_owner, username)
+            .await
+        {
+            forks.push(ForkLinkView {
+                path: format!("{fork_owner}/{fork_repo}"),
+                url: format!("/repo/{fork_owner}/{fork_repo}"),
+            });
+        }
+    }
+    (origin, forks)
+}
+
+fn load_repo_tree_view(
+    repo_path: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    components: &[String],
+    rev: Option<&str>,
+    branch: Option<&str>,
+) -> Result<TreeView, Response> {
+    match tree_view_at(repo_path, browse_target(rev, branch), components) {
+        Ok(view) => Ok(view),
+        Err(TreeError::CommitNotFound) => Err(render_commit_not_found()),
+        Err(TreeError::BranchNotFound) => Err(render_branch_not_found()),
+        Err(TreeError::NoHead | TreeError::NotFound | TreeError::NotFile) => {
+            Err(render_path_not_found())
+        }
+        Err(TreeError::NotDirectory) => Err(render_error_page(
+            StatusCode::NOT_FOUND,
+            "Каталог не найден",
+            "Path is not a directory",
+        )),
+        Err(TreeError::Other(error)) => {
+            warn!("Failed to read tree for {owner}/{repo}: {error}");
+            Err(render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось прочитать репозиторий",
+            ))
+        }
+    }
+}
+
+async fn load_repo_fork_section(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    metadata: &RepositoryMetadata,
+    username: Option<&str>,
+) -> (Option<ForkLinkView>, Vec<ForkLinkView>, Option<String>) {
+    let (forked_from, forks) =
+        load_fork_links(config, owner, repo, metadata.fork_of.as_ref(), username).await;
+    let upstream_pull_url = username.filter(|_| forked_from.is_some()).and_then(|_| {
+        metadata.fork_of.as_ref().map(|origin| {
+            format!(
+                "/repo/{}/{}/pulls/new?from={owner}/{repo}",
+                origin.owner, origin.repo
+            )
+        })
+    });
+    (forked_from, forks, upstream_pull_url)
+}
+
 async fn render_repo_view(
     ctx: &WebContext<'_>,
     owner: &str,
@@ -2226,30 +2553,13 @@ async fn render_repo_view(
         Ok(metadata) => metadata,
         Err(response) => return response,
     };
+    let (forked_from, forks, upstream_pull_url) =
+        load_repo_fork_section(config, owner, repo, &metadata, username.as_deref()).await;
 
     let repo_path = config.general.repos_base.join(owner).join(repo);
-    let view = match tree_view_at(&repo_path, browse_target(rev, branch), &components) {
+    let view = match load_repo_tree_view(&repo_path, owner, repo, &components, rev, branch) {
         Ok(view) => view,
-        Err(TreeError::CommitNotFound) => return render_commit_not_found(),
-        Err(TreeError::BranchNotFound) => return render_branch_not_found(),
-        Err(TreeError::NoHead | TreeError::NotFound | TreeError::NotFile) => {
-            return render_path_not_found();
-        }
-        Err(TreeError::NotDirectory) => {
-            return render_error_page(
-                StatusCode::NOT_FOUND,
-                "Каталог не найден",
-                "Path is not a directory",
-            );
-        }
-        Err(TreeError::Other(error)) => {
-            warn!("Failed to read tree for {owner}/{repo}: {error}");
-            return render_error_page(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Ошибка сервера",
-                "Не удалось прочитать репозиторий",
-            );
-        }
+        Err(response) => return response,
     };
 
     let RepoPageChrome {
@@ -2320,6 +2630,10 @@ async fn render_repo_view(
             ssh_url,
             public_http_url,
             public_ssh_url,
+            fork_url: format!("/repo/{owner}/{repo}/fork"),
+            upstream_pull_url,
+            forked_from,
+            forks,
         }
         .render_or_500(),
     )
@@ -4319,6 +4633,11 @@ struct PullsQuery {
 }
 
 #[derive(Deserialize, Default)]
+struct PullNewQuery {
+    from: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct PullQuery {
     saved: Option<String>,
     err: Option<String>,
@@ -4333,6 +4652,10 @@ struct PullForm {
     source_branch: String,
     #[serde(default)]
     target_branch: String,
+    #[serde(default)]
+    source_owner: String,
+    #[serde(default)]
+    source_repo: String,
 }
 
 fn render_pull_not_found() -> Response {
@@ -4671,6 +4994,79 @@ async fn pulls_list(
     .into_response()
 }
 
+fn parse_repo_reference(raw: &str) -> Option<(String, String)> {
+    let (owner, repo) = raw.trim().split_once('/')?;
+    if !is_valid_username(owner) || !is_valid_repo_name(repo) || owner == "public" {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+async fn fork_ancestors(owner: &str, repo: &str) -> anyhow::Result<HashSet<(String, String)>> {
+    let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+    let mut ancestors = HashSet::new();
+    let mut current = (owner.to_string(), repo.to_string());
+    for _ in 0..64 {
+        if !ancestors.insert(current.clone()) {
+            break;
+        }
+        let metadata = metadata_mgr.get_metadata(&current.0, &current.1).await?;
+        let Some(origin) = metadata.fork_of else {
+            break;
+        };
+        current = (origin.owner, origin.repo);
+    }
+    Ok(ancestors)
+}
+
+async fn same_fork_network(
+    source_owner: &str,
+    source_repo: &str,
+    target_owner: &str,
+    target_repo: &str,
+) -> anyhow::Result<bool> {
+    if source_owner == target_owner && source_repo == target_repo {
+        return Ok(true);
+    }
+    let source_ancestors = fork_ancestors(source_owner, source_repo).await?;
+    let target_ancestors = fork_ancestors(target_owner, target_repo).await?;
+    Ok(source_ancestors
+        .iter()
+        .any(|ancestor| target_ancestors.contains(ancestor)))
+}
+
+async fn ensure_pull_source_accessible(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    source_owner: &str,
+    source_repo: &str,
+    username: &str,
+) -> Result<(), Response> {
+    if source_owner == owner && source_repo == repo {
+        return Ok(());
+    }
+    ensure_read_access(config, source_owner, source_repo, Some(username)).await?;
+    match same_fork_network(source_owner, source_repo, owner, repo).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Недопустимый источник",
+            "Source repository is not in the same fork network",
+        )),
+        Err(error) => {
+            warn!(
+                "Failed to check fork network for {source_owner}/{source_repo} -> {owner}/{repo}: {error}"
+            );
+            Err(render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось проверить сеть форков",
+            ))
+        }
+    }
+}
+
 struct PullFormPage<'a> {
     config: &'a Config,
     owner: &'a str,
@@ -4682,7 +5078,10 @@ struct PullFormPage<'a> {
     body_value: String,
     source_value: String,
     target_value: String,
-    branches: Vec<String>,
+    source_owner: String,
+    source_repo: String,
+    source_branches: Vec<String>,
+    target_branches: Vec<String>,
     error: Option<String>,
     status: StatusCode,
 }
@@ -4711,15 +5110,25 @@ async fn render_pull_form_page(page: PullFormPage<'_>) -> Response {
             "Сохранить".to_string(),
         ),
     };
-    let branches = page
-        .branches
+    let source_branches = page
+        .source_branches
         .into_iter()
         .map(|name| PullBranchOptionView {
-            source_selected: name == page.source_value,
-            target_selected: name == page.target_value,
+            selected: name == page.source_value,
             name,
         })
         .collect();
+    let target_branches = page
+        .target_branches
+        .into_iter()
+        .map(|name| PullBranchOptionView {
+            selected: name == page.target_value,
+            name,
+        })
+        .collect();
+    let same_repo = page.source_owner == page.owner && page.source_repo == page.repo;
+    let source_repo_label =
+        (!same_repo).then(|| format!("{}/{}", page.source_owner, page.source_repo));
     let template = PullFormTemplate {
         user: page.username.to_string(),
         avatar_initial: avatar_initial(Some(page.username)),
@@ -4737,7 +5146,11 @@ async fn render_pull_form_page(page: PullFormPage<'_>) -> Response {
         body_value: page.body_value,
         source_value: page.source_value,
         target_value: page.target_value,
-        branches,
+        source_owner_value: page.source_owner,
+        source_repo_value: page.source_repo,
+        source_repo_label,
+        source_branches,
+        target_branches,
         error: page.error,
         pulls_url,
         files_url: tree_url_at(page.owner, page.repo, None, None, &[]),
@@ -4749,6 +5162,7 @@ async fn render_pull_form_page(page: PullFormPage<'_>) -> Response {
 async fn pull_new_form(
     user: Option<AuthUser>,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
+    Query(query): Query<PullNewQuery>,
     State(config): State<Config>,
 ) -> Response {
     let username = user.map(|AuthUser(name)| name);
@@ -4759,19 +5173,75 @@ async fn pull_new_form(
     let Some(username) = username else {
         return Redirect::to("/login").into_response();
     };
-    let repo_path = config.general.repos_base.join(&owner).join(&repo);
-    let branches = crate::git::default_branch::local_branches(&repo_path);
-    let default_target = crate::git::default_branch::name(&repo_path)
-        .filter(|name| branches.contains(name))
-        .or_else(|| branches.first().cloned())
+    let (source_owner, source_repo) = match query
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => (owner.clone(), repo.clone()),
+        Some(raw) => match parse_repo_reference(raw) {
+            Some(coords) => coords,
+            None => {
+                return render_error_page(
+                    StatusCode::BAD_REQUEST,
+                    "Неверный репозиторий-источник",
+                    "Invalid source repository",
+                );
+            }
+        },
+    };
+    let same_repo = source_owner == owner && source_repo == repo;
+    if let Err(response) = ensure_pull_source_accessible(
+        &config,
+        &owner,
+        &repo,
+        &source_owner,
+        &source_repo,
+        &username,
+    )
+    .await
+    {
+        return response;
+    }
+    let target_path = config.general.repos_base.join(&owner).join(&repo);
+    let source_path = config
+        .general
+        .repos_base
+        .join(&source_owner)
+        .join(&source_repo);
+    let target_branches = crate::git::default_branch::local_branches(&target_path);
+    let source_branches = if same_repo {
+        target_branches.clone()
+    } else {
+        crate::git::default_branch::local_branches(&source_path)
+    };
+    let default_target = crate::git::default_branch::name(&target_path)
+        .filter(|name| target_branches.contains(name))
+        .or_else(|| target_branches.first().cloned())
         .unwrap_or_default();
-    let default_source = branches
-        .iter()
-        .find(|name| **name != default_target)
-        .cloned()
-        .unwrap_or_default();
-    let error = (branches.len() < 2)
-        .then(|| "Для создания pull request нужно минимум две локальные ветки".to_string());
+    let default_source = if same_repo {
+        source_branches
+            .iter()
+            .find(|name| **name != default_target)
+            .cloned()
+            .or_else(|| source_branches.first().cloned())
+            .unwrap_or_default()
+    } else {
+        crate::git::default_branch::name(&source_path)
+            .filter(|name| source_branches.contains(name))
+            .or_else(|| source_branches.first().cloned())
+            .unwrap_or_default()
+    };
+    let error = if source_branches.is_empty() {
+        Some("В исходном репозитории нет веток".to_string())
+    } else if target_branches.is_empty() {
+        Some("В целевом репозитории нет веток".to_string())
+    } else if same_repo && target_branches.len() < 2 {
+        Some("Для создания pull request нужно минимум две локальные ветки".to_string())
+    } else {
+        None
+    };
     render_pull_form_page(PullFormPage {
         config: &config,
         owner: &owner,
@@ -4783,11 +5253,33 @@ async fn pull_new_form(
         body_value: String::new(),
         source_value: default_source,
         target_value: default_target,
-        branches,
+        source_owner,
+        source_repo,
+        source_branches,
+        target_branches,
         error,
         status: StatusCode::OK,
     })
     .await
+}
+
+fn parse_pull_form_source(
+    owner: &str,
+    repo: &str,
+    form: &PullForm,
+) -> Result<(String, String), Response> {
+    let raw_source_owner = form.source_owner.trim();
+    let raw_source_repo = form.source_repo.trim();
+    if raw_source_owner.is_empty() && raw_source_repo.is_empty() {
+        return Ok((owner.to_string(), repo.to_string()));
+    }
+    parse_repo_reference(&format!("{raw_source_owner}/{raw_source_repo}")).ok_or_else(|| {
+        render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Неверный репозиторий-источник",
+            "Invalid source repository",
+        )
+    })
 }
 
 async fn pull_create_submit(
@@ -4800,17 +5292,44 @@ async fn pull_create_submit(
         Ok(metadata) => metadata,
         Err(response) => return response,
     };
-    let repo_path = config.general.repos_base.join(&owner).join(&repo);
-    let branches = crate::git::default_branch::local_branches(&repo_path);
+    let (source_owner, source_repo) = match parse_pull_form_source(&owner, &repo, &form) {
+        Ok(coords) => coords,
+        Err(response) => return response,
+    };
+    let same_repo = source_owner == owner && source_repo == repo;
+    if let Err(response) = ensure_pull_source_accessible(
+        &config,
+        &owner,
+        &repo,
+        &source_owner,
+        &source_repo,
+        &username,
+    )
+    .await
+    {
+        return response;
+    }
+    let target_path = config.general.repos_base.join(&owner).join(&repo);
+    let source_path = config
+        .general
+        .repos_base
+        .join(&source_owner)
+        .join(&source_repo);
+    let target_branches = crate::git::default_branch::local_branches(&target_path);
+    let source_branches = if same_repo {
+        target_branches.clone()
+    } else {
+        crate::git::default_branch::local_branches(&source_path)
+    };
     let validated = validate_pull_fields(&form.title, &form.body).and_then(|(title, body)| {
-        validate_pull_branches(&form.source_branch, &form.target_branch)
+        validate_pull_branches_for(&form.source_branch, &form.target_branch, same_repo)
             .map(|(source, target)| (title, body, source, target))
     });
     let result = validated.and_then(|(title, body, source, target)| {
-        if !branches.contains(&source) {
+        if !source_branches.contains(&source) {
             return Err("Исходная ветка не найдена");
         }
-        if !branches.contains(&target) {
+        if !target_branches.contains(&target) {
             return Err("Целевая ветка не найдена");
         }
         Ok((title, body, source, target))
@@ -4822,6 +5341,8 @@ async fn pull_create_submit(
                 .create(
                     &owner,
                     &repo,
+                    &source_owner,
+                    &source_repo,
                     &username,
                     &title,
                     &body,
@@ -4854,7 +5375,10 @@ async fn pull_create_submit(
                 body_value: form.body,
                 source_value: form.source_branch,
                 target_value: form.target_branch,
-                branches,
+                source_owner,
+                source_repo,
+                source_branches,
+                target_branches,
                 error: Some(message.to_string()),
                 status: StatusCode::BAD_REQUEST,
             })
@@ -4902,12 +5426,24 @@ fn pull_comment_views(
 }
 
 fn pull_changes_view(
-    repo_path: &std::path::Path,
+    repos_base: &std::path::Path,
     owner: &str,
     repo: &str,
     pull: &PullRequest,
 ) -> (DiffSummaryView, Option<String>) {
-    match crate::web::gui::diff::branch_diff(repo_path, &pull.source_branch, &pull.target_branch) {
+    let target_path = repos_base.join(owner).join(repo);
+    let result = if pull.source_owner == owner && pull.source_repo == repo {
+        crate::web::gui::diff::branch_diff(&target_path, &pull.source_branch, &pull.target_branch)
+    } else {
+        let source_path = repos_base.join(&pull.source_owner).join(&pull.source_repo);
+        crate::web::gui::diff::branch_diff_from_repo(
+            &target_path,
+            &source_path,
+            &pull.source_branch,
+            &pull.target_branch,
+        )
+    };
+    match result {
         Ok(branch_diff) => (diff_summary_view(branch_diff.changes), None),
         Err(error) => {
             warn!(
@@ -4984,7 +5520,41 @@ async fn pull_view(
         .as_deref()
         .map(|commit| format!("/repo/{owner}/{repo}/commit/{commit}"));
 
-    let (changes, diff_error) = pull_changes_view(&repo_path, &owner, &repo, &pull);
+    let source_repo_label = (pull.source_owner != owner || pull.source_repo != repo)
+        .then(|| format!("{}/{}", pull.source_owner, pull.source_repo));
+    let source_repo_url = match source_repo_label.as_ref() {
+        Some(_) => {
+            let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
+            let visible = repo_exists(&config, &pull.source_owner, &pull.source_repo)
+                && match metadata_mgr
+                    .get_metadata(&pull.source_owner, &pull.source_repo)
+                    .await
+                {
+                    Ok(source_metadata) => {
+                        metadata_mgr
+                            .metadata_access_allowed(
+                                &source_metadata,
+                                &pull.source_owner,
+                                username.as_deref(),
+                            )
+                            .await
+                    }
+                    Err(error) => {
+                        warn!(
+                            "Failed to load metadata for pull request source {}/{}: {error}",
+                            pull.source_owner, pull.source_repo
+                        );
+                        false
+                    }
+                };
+            visible.then(|| format!("/repo/{}/{}", pull.source_owner, pull.source_repo))
+        }
+        None => None,
+    };
+    let (changes, diff_error) = {
+        let _guard = mirror::MIRROR_LOCK.lock().await;
+        pull_changes_view(&config.general.repos_base, &owner, &repo, &pull)
+    };
     let error = query
         .err
         .filter(|message| !message.is_empty())
@@ -5014,6 +5584,8 @@ async fn pull_view(
             is_merged,
             source_branch: pull.source_branch,
             target_branch: pull.target_branch,
+            source_repo_label,
+            source_repo_url,
             created_label: format_time_label(pull.created_at, now_ts),
             updated_label: format_time_label(pull.updated_at, now_ts),
             closed_note,
@@ -5065,7 +5637,10 @@ async fn pull_edit_form(
         body_value: pull.body,
         source_value: pull.source_branch,
         target_value: pull.target_branch,
-        branches: Vec::new(),
+        source_owner: pull.source_owner,
+        source_repo: pull.source_repo,
+        source_branches: Vec::new(),
+        target_branches: Vec::new(),
         error: None,
         status: StatusCode::OK,
     })
@@ -5120,7 +5695,10 @@ async fn pull_edit_submit(
                 body_value: form.body,
                 source_value: pull.source_branch,
                 target_value: pull.target_branch,
-                branches: Vec::new(),
+                source_owner: pull.source_owner,
+                source_repo: pull.source_repo,
+                source_branches: Vec::new(),
+                target_branches: Vec::new(),
                 error: Some(message.to_string()),
                 status: StatusCode::BAD_REQUEST,
             })
@@ -5437,6 +6015,97 @@ async fn pull_state_submit(
     }
 }
 
+async fn ensure_pull_merge_source(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    pull: &PullRequest,
+) -> Option<Response> {
+    if pull.source_owner == owner && pull.source_repo == repo {
+        return None;
+    }
+    let source_path = config
+        .general
+        .repos_base
+        .join(&pull.source_owner)
+        .join(&pull.source_repo);
+    if !source_path.is_dir() {
+        return Some(pull_redirect(
+            owner,
+            repo,
+            pull.number,
+            None,
+            Some("Исходный репозиторий pull request не найден"),
+        ));
+    }
+    match same_fork_network(&pull.source_owner, &pull.source_repo, owner, repo).await {
+        Ok(true) => None,
+        Ok(false) => Some(pull_redirect(
+            owner,
+            repo,
+            pull.number,
+            None,
+            Some("Исходный и целевой репозитории не входят в одну сеть форков"),
+        )),
+        Err(error) => {
+            warn!(
+                "Failed to check fork network for pull request #{} in {owner}/{repo}: {error}",
+                pull.number
+            );
+            Some(render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось проверить сеть форков",
+            ))
+        }
+    }
+}
+
+fn merge_pull_into_repository(
+    config: &Config,
+    repo_path: &std::path::Path,
+    pull: &PullRequest,
+    same_repo: bool,
+    username: &str,
+    commit_message: &str,
+    now: i64,
+) -> Result<String, crate::git::pull_merge::MergeError> {
+    if same_repo {
+        return crate::git::pull_merge::merge_branches(
+            repo_path,
+            &pull.source_branch,
+            &pull.target_branch,
+            username,
+            commit_message,
+            now,
+        );
+    }
+    let source_path = config
+        .general
+        .repos_base
+        .join(&pull.source_owner)
+        .join(&pull.source_repo);
+    let Some(source_id) = crate::git::fork::branch_commit_id(&source_path, &pull.source_branch)
+        .map_err(|error| crate::git::pull_merge::MergeError::Git(error.to_string()))?
+    else {
+        return Err(crate::git::pull_merge::MergeError::SourceBranchNotFound);
+    };
+    crate::git::fork::ensure_object_present(&source_path, repo_path, source_id)
+        .map_err(|error| crate::git::pull_merge::MergeError::Git(error.to_string()))?;
+    crate::git::pull_merge::merge_commit_into_branch(
+        repo_path,
+        &source_id.to_string(),
+        &format!(
+            "{}/{}:{}",
+            pull.source_owner, pull.source_repo, pull.source_branch
+        ),
+        &pull.target_branch,
+        username,
+        commit_message,
+        now,
+    )
+}
+
 async fn pull_merge_submit(
     AuthUser(username): AuthUser,
     AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
@@ -5470,21 +6139,27 @@ async fn pull_merge_submit(
     }
 
     let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let same_repo = pull.source_owner == owner && pull.source_repo == repo;
+    let _guard = mirror::MIRROR_LOCK.lock().await;
+    if let Some(response) = ensure_pull_merge_source(&config, &owner, &repo, &pull).await {
+        return response;
+    }
     let now = now_unix();
     let mut commit_message = format!("Merge pull request #{}: {}\n", pull.number, pull.title);
     let body = pull.body.trim();
     if !body.is_empty() {
         let _ = write!(commit_message, "\n{body}\n");
     }
-    let _guard = mirror::MIRROR_LOCK.lock().await;
-    match crate::git::pull_merge::merge_branches(
+    let merge_result = merge_pull_into_repository(
+        &config,
         &repo_path,
-        &pull.source_branch,
-        &pull.target_branch,
+        &pull,
+        same_repo,
         &username,
         &commit_message,
         now,
-    ) {
+    );
+    match merge_result {
         Ok(merge_commit) => {
             let manager = PullRequestManager::new(crate::db::get());
             match manager
@@ -6375,6 +7050,47 @@ async fn transfer_repo_form(
         );
     }
 
+    if let Err(e) = metadata_mgr
+        .update_fork_origins(&owner, &repo, &new_owner)
+        .await
+    {
+        warn!("Failed to update fork origins for {owner}/{repo} -> {new_owner}: {e}; rolling back");
+        if let Err(rollback_error) = metadata_mgr
+            .update_fork_origins(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back fork origins for {owner}/{repo}: {rollback_error}");
+        }
+        if let Err(rollback_error) = pulls_mgr
+            .transfer_repository(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!(
+                "Failed to roll back pull requests transfer for {owner}/{repo}: {rollback_error}"
+            );
+        }
+        if let Err(rollback_error) = issues_mgr
+            .transfer_repository(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back issues transfer for {owner}/{repo}: {rollback_error}");
+        }
+        if let Err(rollback_error) = metadata_mgr
+            .transfer_repository(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back metadata transfer for {owner}/{repo}: {rollback_error}");
+        }
+        let old_path = config.general.repos_base.join(&owner).join(&repo);
+        rollback_repository_move(&moved_path, &old_path);
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Не удалось обновить ссылки форков репозитория"),
+        );
+    }
+
     let message = format!("Репозиторий {owner}/{repo} перенесён пользователю {new_owner}");
     info!("{message}");
     dashboard_redirect_with_message(&message)
@@ -6405,6 +7121,7 @@ async fn delete_repo_form(
         return render_repo_not_found();
     }
 
+    let _guard = mirror::MIRROR_LOCK.lock().await;
     if let Err(e) = std::fs::remove_dir_all(&repo_path) {
         warn!("Failed to delete repository {owner}/{repo}: {e}");
         return settings_redirect(
@@ -6418,6 +7135,9 @@ async fn delete_repo_form(
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
     if let Err(e) = metadata_mgr.delete_metadata(&owner, &repo).await {
         warn!("Failed to delete metadata for {owner}/{repo}: {e}");
+    }
+    if let Err(e) = metadata_mgr.detach_forks(&owner, &repo).await {
+        warn!("Failed to detach forks of {owner}/{repo}: {e}");
     }
     let issues_mgr = IssueManager::new(crate::db::get());
     if let Err(e) = issues_mgr.delete_for_repo(&owner, &repo).await {
@@ -7581,6 +8301,7 @@ async fn admin_delete_repo(
     if let Err(response) = require_admin(&admin).await {
         return response;
     }
+    let _guard = mirror::MIRROR_LOCK.lock().await;
     if !repo_exists(&config, &owner, &repo) {
         return admin_redirect(None, Some("Репозиторий не найден"));
     }
@@ -7594,6 +8315,9 @@ async fn admin_delete_repo(
     let metadata_mgr = RepositoryMetadataManager::new(crate::db::get());
     if let Err(e) = metadata_mgr.delete_metadata(&owner, &repo).await {
         warn!("Failed to delete metadata for {owner}/{repo}: {e}");
+    }
+    if let Err(e) = metadata_mgr.detach_forks(&owner, &repo).await {
+        warn!("Failed to detach forks of {owner}/{repo}: {e}");
     }
     let issues_mgr = IssueManager::new(crate::db::get());
     if let Err(e) = issues_mgr.delete_for_repo(&owner, &repo).await {
@@ -8050,6 +8774,70 @@ mod tests {
         );
         assert_eq!(IssueFilter::parse(Some("all")).state(), None);
         assert_eq!(IssueFilter::parse(None), IssueFilter::Open);
+    }
+
+    #[test]
+    fn parses_pull_form_source_repository() {
+        let mut form = PullForm {
+            title: String::new(),
+            body: String::new(),
+            source_branch: String::new(),
+            target_branch: String::new(),
+            source_owner: String::new(),
+            source_repo: String::new(),
+        };
+        assert_eq!(
+            parse_pull_form_source("alice", "repo", &form).unwrap(),
+            ("alice".to_string(), "repo".to_string())
+        );
+
+        form.source_owner = " bob ".to_string();
+        form.source_repo = " fork ".to_string();
+        assert_eq!(
+            parse_pull_form_source("alice", "repo", &form).unwrap(),
+            ("bob".to_string(), "fork".to_string())
+        );
+
+        form.source_owner = "bob".to_string();
+        form.source_repo = String::new();
+        assert_eq!(
+            parse_pull_form_source("alice", "repo", &form)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        form.source_owner = "public".to_string();
+        form.source_repo = "fork".to_string();
+        assert_eq!(
+            parse_pull_form_source("alice", "repo", &form)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        form.source_owner = "bob/repo".to_string();
+        form.source_repo = "fork".to_string();
+        assert_eq!(
+            parse_pull_form_source("alice", "repo", &form)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn parses_source_repository_reference() {
+        assert_eq!(
+            parse_repo_reference(" alice/repo "),
+            Some(("alice".to_string(), "repo".to_string()))
+        );
+        assert_eq!(parse_repo_reference("alice"), None);
+        assert_eq!(parse_repo_reference("alice/repo/extra"), None);
+        assert_eq!(parse_repo_reference("public/repo"), None);
+        assert_eq!(parse_repo_reference("../repo"), None);
+        assert_eq!(parse_repo_reference("alice/.."), None);
+        assert_eq!(parse_repo_reference("/repo"), None);
     }
 
     #[test]

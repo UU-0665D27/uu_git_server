@@ -83,6 +83,13 @@ const fn default_issues_enabled() -> bool {
     true
 }
 
+/// Репозиторий, от которого создан форк.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    pub owner: String,
+    pub repo: String,
+}
+
 /// Метаданные репозитория
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryMetadata {
@@ -94,6 +101,9 @@ pub struct RepositoryMetadata {
     /// Включён ли раздел Issues. Для зеркал по умолчанию выключен.
     #[serde(default = "default_issues_enabled")]
     pub issues_enabled: bool,
+    /// Непосредственный upstream-репозиторий, если это форк.
+    #[serde(default)]
+    pub fork_of: Option<ForkOrigin>,
 }
 
 impl Default for RepositoryMetadata {
@@ -103,6 +113,7 @@ impl Default for RepositoryMetadata {
             collaborators: Vec::new(),
             mirror: None,
             issues_enabled: true,
+            fork_of: None,
         }
     }
 }
@@ -276,12 +287,26 @@ impl RepositoryMetadataManager {
             );
         // Старые документы зеркал не содержат поля: для них Issues выключены.
         let issues_enabled = issues_enabled_from_document(&document, mirror.is_some());
+        let fork_of =
+            document.get_document("fork_of").ok().and_then(
+                |doc| match mongodb::bson::from_document::<ForkOrigin>(doc.clone()) {
+                    Ok(origin) if !origin.owner.is_empty() && !origin.repo.is_empty() => {
+                        Some(origin)
+                    }
+                    Ok(_) => None,
+                    Err(e) => {
+                        warn!("Failed to parse fork origin for {owner}/{repo}: {e}");
+                        None
+                    }
+                },
+            );
 
         Ok(RepositoryMetadata {
             visibility,
             collaborators,
             mirror,
             issues_enabled,
+            fork_of,
         })
     }
 
@@ -356,6 +381,93 @@ impl RepositoryMetadataManager {
                 },
             )
             .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    /// Сохранить метаданные созданного форка. Видимость наследуется от
+    /// upstream, остальные настройки начинаются с значений обычного репозитория.
+    pub async fn set_fork_metadata(
+        &self,
+        owner: &str,
+        repo: &str,
+        visibility: Visibility,
+        fork_of: &ForkOrigin,
+    ) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_one(
+                doc! { "_id": Self::document_id(owner, repo) },
+                doc! {
+                    "$set": {
+                        "visibility": visibility.as_str(),
+                        "fork_of": {
+                            "owner": &fork_of.owner,
+                            "repo": &fork_of.repo,
+                        }
+                    },
+                    "$setOnInsert": {
+                        "owner": owner,
+                        "repo": repo,
+                        "collaborators": [],
+                        "issues_enabled": true
+                    }
+                },
+            )
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    /// Список форков репозитория (владелец и имя каждого).
+    pub async fn list_forks(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        let mut cursor = collection
+            .find(doc! { "fork_of.owner": owner, "fork_of.repo": repo })
+            .projection(doc! { "owner": 1, "repo": 1, "_id": 1 })
+            .await?;
+        let mut forks = Vec::new();
+        while cursor.advance().await? {
+            let document = cursor.deserialize_current()?;
+            if let Some(pair) = repository_from_document(&document) {
+                forks.push(pair);
+            }
+        }
+        forks.sort();
+        forks.dedup();
+        Ok(forks)
+    }
+
+    /// Обновляет ссылки форков при переносе upstream-репозитория другому владельцу.
+    pub async fn update_fork_origins(
+        &self,
+        old_owner: &str,
+        repo: &str,
+        new_owner: &str,
+    ) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_many(
+                doc! { "fork_of.owner": old_owner, "fork_of.repo": repo },
+                doc! { "$set": { "fork_of.owner": new_owner } },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Отвязать прямые форки от удаляемого upstream-репозитория: они
+    /// сохраняются как самостоятельные репозитории без `fork_of`.
+    pub async fn detach_forks(&self, owner: &str, repo: &str) -> anyhow::Result<()> {
+        let collection = crate::db::repo_metadata_collection(&self.db);
+        collection
+            .update_many(
+                doc! { "fork_of.owner": owner, "fork_of.repo": repo },
+                doc! { "$unset": { "fork_of": "" } },
+            )
             .await?;
         Ok(())
     }
@@ -632,6 +744,7 @@ mod tests {
             collaborators: collaborators.iter().map(ToString::to_string).collect(),
             mirror: None,
             issues_enabled: true,
+            fork_of: None,
         }
     }
 
@@ -779,11 +892,55 @@ mod tests {
             "https://example.com/repo"
         );
 
+        let fork = doc! {
+            "_id": "bob/repo",
+            "owner": "bob",
+            "repo": "repo",
+            "fork_of": { "owner": "alice", "repo": "upstream" },
+        };
+        let document = transferred_metadata_document(Some(fork), "bob", "repo", "carol");
+        assert_eq!(
+            document
+                .get_document("fork_of")
+                .unwrap()
+                .get_str("owner")
+                .unwrap(),
+            "alice"
+        );
+        assert_eq!(
+            document
+                .get_document("fork_of")
+                .unwrap()
+                .get_str("repo")
+                .unwrap(),
+            "upstream"
+        );
+
         let fresh = transferred_metadata_document(None, "alice", "new-repo", "bob");
         assert_eq!(fresh.get_str("_id").unwrap(), "bob/new-repo");
         assert_eq!(fresh.get_str("owner").unwrap(), "bob");
         assert_eq!(fresh.get_str("visibility").unwrap(), "public");
         assert_eq!(fresh.get_array("collaborators").unwrap().as_slice(), []);
+    }
+
+    #[test]
+    fn fork_origin_roundtrips_through_metadata_document() {
+        let metadata = RepositoryMetadata {
+            fork_of: Some(ForkOrigin {
+                owner: "alice".to_string(),
+                repo: "upstream".to_string(),
+            }),
+            ..RepositoryMetadata::default()
+        };
+        let document = mongodb::bson::to_document(&metadata).unwrap();
+        let parsed: RepositoryMetadata = mongodb::bson::from_document(document).unwrap();
+        assert_eq!(
+            parsed.fork_of,
+            Some(ForkOrigin {
+                owner: "alice".to_string(),
+                repo: "upstream".to_string(),
+            })
+        );
     }
 
     #[test]

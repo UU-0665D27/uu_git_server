@@ -61,21 +61,19 @@ fn has_merge_base(
 ///
 /// При конфликтах не изменяет целевую ветку и возвращает
 /// [`MergeError::Conflict`]. Возвращает SHA созданного merge-коммита.
-pub fn merge_branches(
-    repo_path: &Path,
-    source_branch: &str,
+fn merge_commit_ids(
+    repo: &gix::Repository,
+    source_id: gix::ObjectId,
+    source_label: &str,
     target_branch: &str,
     actor: &str,
     message: &str,
     now: i64,
 ) -> Result<String, MergeError> {
-    let repo = gix::open(repo_path).map_err(|error| MergeError::Git(error.to_string()))?;
-    let source_id =
-        branch_commit_id(&repo, source_branch).map_err(|_| MergeError::SourceBranchNotFound)?;
     let target_id =
-        branch_commit_id(&repo, target_branch).map_err(|_| MergeError::TargetBranchNotFound)?;
+        branch_commit_id(repo, target_branch).map_err(|_| MergeError::TargetBranchNotFound)?;
 
-    if !has_merge_base(&repo, target_id, source_id)? {
+    if !has_merge_base(repo, target_id, source_id)? {
         return Err(MergeError::NoMergeBase);
     }
 
@@ -85,7 +83,7 @@ pub fn merge_branches(
     let labels = gix::merge::blob::builtin_driver::text::Labels {
         ancestor: Some(BStr::new("base")),
         current: Some(BStr::new(target_branch)),
-        other: Some(BStr::new(source_branch)),
+        other: Some(BStr::new(source_label)),
     };
     let mut outcome = repo
         .merge_commits(target_id, source_id, labels, options.into())
@@ -128,11 +126,71 @@ pub fn merge_branches(
         ref_name.as_str(),
         merge_id,
         gix::refs::transaction::PreviousValue::MustExistAndMatch(target_id.into()),
-        format!("merge pull request: {source_branch} into {target_branch}"),
+        format!("merge pull request: {source_label} into {target_branch}"),
     )
     .map_err(|error| MergeError::Git(error.to_string()))?;
 
     Ok(merge_id.to_string())
+}
+
+/// Сливает `source_branch` в `target_branch`, создавая merge-коммит.
+///
+/// При конфликтах не изменяет целевую ветку и возвращает
+/// [`MergeError::Conflict`]. Возвращает SHA созданного merge-коммита.
+pub fn merge_branches(
+    repo_path: &Path,
+    source_branch: &str,
+    target_branch: &str,
+    actor: &str,
+    message: &str,
+    now: i64,
+) -> Result<String, MergeError> {
+    let repo = gix::open(repo_path).map_err(|error| MergeError::Git(error.to_string()))?;
+    let source_id =
+        branch_commit_id(&repo, source_branch).map_err(|_| MergeError::SourceBranchNotFound)?;
+    merge_commit_ids(
+        &repo,
+        source_id,
+        source_branch,
+        target_branch,
+        actor,
+        message,
+        now,
+    )
+}
+
+/// Сливает коммит из другого репозитория форк-сети (объекты уже перенесены
+/// в `repo_path`) в локальную целевую ветку.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_commit_into_branch(
+    repo_path: &Path,
+    source_commit: &str,
+    source_label: &str,
+    target_branch: &str,
+    actor: &str,
+    message: &str,
+    now: i64,
+) -> Result<String, MergeError> {
+    let repo = gix::open(repo_path).map_err(|error| MergeError::Git(error.to_string()))?;
+    let source_id = source_commit
+        .parse::<gix::ObjectId>()
+        .map_err(|_| MergeError::SourceBranchNotFound)?;
+    if repo
+        .try_find_object(source_id)
+        .map_err(|error| MergeError::Git(error.to_string()))?
+        .is_none()
+    {
+        return Err(MergeError::SourceBranchNotFound);
+    }
+    merge_commit_ids(
+        &repo,
+        source_id,
+        source_label,
+        target_branch,
+        actor,
+        message,
+        now,
+    )
 }
 
 #[cfg(test)]
@@ -241,6 +299,138 @@ mod tests {
         let result = merge_branches(dir.path(), "feature", "main", "alice", "Merge", 400);
         assert!(matches!(result, Err(MergeError::Conflict)));
         assert_eq!(branch_id(&repo, "main"), target);
+    }
+
+    #[test]
+    fn merges_commit_from_another_fork_repository() {
+        let base = tempfile::tempdir().unwrap();
+        let source_path = base.path().join("alice/source");
+        let target_path = base.path().join("bob/target");
+        let source_repo = gix::init_bare(&source_path).unwrap();
+        let root = write_commit(&source_repo, "root", 100, &[], &[("a.txt", b"root\n")]);
+        set_branch(&source_repo, "main", root);
+        crate::git::fork::fork_repository(base.path(), "alice", "source", "bob", "target").unwrap();
+
+        // Новый коммит появляется в форке уже после создания target.
+        let source_commit = write_commit(
+            &source_repo,
+            "feature",
+            200,
+            &[root],
+            &[("a.txt", b"root\n"), ("feature.txt", b"f\n")],
+        );
+        set_branch(&source_repo, "feature", source_commit);
+
+        let target_repo = gix::open(&target_path).unwrap();
+        let target_commit = write_commit(
+            &target_repo,
+            "target",
+            300,
+            &[root],
+            &[("a.txt", b"root\n"), ("target.txt", b"t\n")],
+        );
+        set_branch(&target_repo, "main", target_commit);
+        drop(target_repo);
+
+        assert!(
+            crate::git::fork::ensure_object_present(&source_path, &target_path, source_commit)
+                .unwrap()
+        );
+        let merged = merge_commit_into_branch(
+            &target_path,
+            &source_commit.to_string(),
+            "alice/source:feature",
+            "main",
+            "bob",
+            "Merge fork",
+            400,
+        )
+        .unwrap();
+        let target_repo = gix::open(&target_path).unwrap();
+        assert_eq!(branch_id(&target_repo, "main").to_string(), merged);
+        let commit = target_repo
+            .find_commit(branch_id(&target_repo, "main"))
+            .unwrap();
+        let parents: Vec<_> = commit.parent_ids().map(gix::Id::detach).collect();
+        assert_eq!(parents, vec![target_commit, source_commit]);
+    }
+
+    #[test]
+    fn refuses_conflicting_merge_from_another_fork_repository() {
+        let base = tempfile::tempdir().unwrap();
+        let source_path = base.path().join("alice/source");
+        let target_path = base.path().join("bob/target");
+        let source_repo = gix::init_bare(&source_path).unwrap();
+        let root = write_commit(&source_repo, "root", 100, &[], &[("a.txt", b"base\n")]);
+        set_branch(&source_repo, "main", root);
+        crate::git::fork::fork_repository(base.path(), "alice", "source", "bob", "target").unwrap();
+
+        let source_commit = write_commit(
+            &source_repo,
+            "feature",
+            200,
+            &[root],
+            &[("a.txt", b"source\n")],
+        );
+        set_branch(&source_repo, "feature", source_commit);
+
+        let target_repo = gix::open(&target_path).unwrap();
+        let target_commit = write_commit(
+            &target_repo,
+            "target",
+            300,
+            &[root],
+            &[("a.txt", b"target\n")],
+        );
+        set_branch(&target_repo, "main", target_commit);
+        drop(target_repo);
+
+        assert!(
+            crate::git::fork::ensure_object_present(&source_path, &target_path, source_commit)
+                .unwrap()
+        );
+        let result = merge_commit_into_branch(
+            &target_path,
+            &source_commit.to_string(),
+            "alice/source:feature",
+            "main",
+            "bob",
+            "Merge fork",
+            400,
+        );
+        assert!(matches!(result, Err(MergeError::Conflict)));
+        let target_repo = gix::open(&target_path).unwrap();
+        assert_eq!(branch_id(&target_repo, "main"), target_commit);
+    }
+
+    #[test]
+    fn cross_repository_merge_requires_source_object_in_target() {
+        let base = tempfile::tempdir().unwrap();
+        let source_path = base.path().join("alice/source");
+        let target_path = base.path().join("bob/target");
+        let source_repo = gix::init_bare(&source_path).unwrap();
+        let root = write_commit(&source_repo, "root", 100, &[], &[("a.txt", b"root\n")]);
+        set_branch(&source_repo, "main", root);
+        crate::git::fork::fork_repository(base.path(), "alice", "source", "bob", "target").unwrap();
+        let missing = write_commit(
+            &source_repo,
+            "feature",
+            200,
+            &[root],
+            &[("a.txt", b"source\n")],
+        );
+        set_branch(&source_repo, "feature", missing);
+
+        let result = merge_commit_into_branch(
+            &target_path,
+            &missing.to_string(),
+            "alice/source:feature",
+            "main",
+            "bob",
+            "Merge fork",
+            400,
+        );
+        assert!(matches!(result, Err(MergeError::SourceBranchNotFound)));
     }
 
     #[test]

@@ -651,17 +651,13 @@ fn resolve_branch_commit<'repo>(
     repo.find_commit(id).map_err(|_| TreeError::BranchNotFound)
 }
 
-/// Сравнивает исходную ветку PR с её merge-base относительно целевой ветки.
-pub fn branch_diff(
-    path: &Path,
-    source_branch: &str,
-    target_branch: &str,
+fn branch_diff_commits<'repo>(
+    repo: &'repo gix::Repository,
+    source_commit: &gix::Commit<'repo>,
+    target_commit: &gix::Commit<'repo>,
 ) -> Result<BranchDiff, TreeError> {
-    let repo = gix::open(path).map_err(git_error)?;
-    let source_commit = resolve_branch_commit(&repo, source_branch)?;
-    let target_commit = resolve_branch_commit(&repo, target_branch)?;
-    let source = commit_summary(&source_commit)?;
-    let target = commit_summary(&target_commit)?;
+    let source = commit_summary(source_commit)?;
+    let target = commit_summary(target_commit)?;
 
     let merge_base_id = repo
         .merge_base(source_commit.id, target_commit.id)
@@ -676,13 +672,51 @@ pub fn branch_diff(
     };
     let merge_base = base_commit.as_ref().map(commit_summary).transpose()?;
     let new_tree = source_commit.tree().map_err(git_error)?;
-    let changes = diff_trees(&repo, &old_tree, &new_tree)?;
+    let changes = diff_trees(repo, &old_tree, &new_tree)?;
     Ok(BranchDiff {
         source,
         target,
         merge_base,
         changes,
     })
+}
+
+/// Сравнивает исходную ветку PR с её merge-base относительно целевой ветки.
+pub fn branch_diff(
+    path: &Path,
+    source_branch: &str,
+    target_branch: &str,
+) -> Result<BranchDiff, TreeError> {
+    let repo = gix::open(path).map_err(git_error)?;
+    let source_commit = resolve_branch_commit(&repo, source_branch)?;
+    let target_commit = resolve_branch_commit(&repo, target_branch)?;
+    branch_diff_commits(&repo, &source_commit, &target_commit)
+}
+
+/// Сравнивает ветку исходного репозитория (например, форка) с веткой целевого.
+///
+/// Недостающие объекты источника переносятся в целевой репозиторий, после чего
+/// diff строится нативно в одном `gix`-репозитории.
+pub fn branch_diff_from_repo(
+    target_path: &Path,
+    source_path: &Path,
+    source_branch: &str,
+    target_branch: &str,
+) -> Result<BranchDiff, TreeError> {
+    if target_path == source_path {
+        return branch_diff(target_path, source_branch, target_branch);
+    }
+    let source_repo = gix::open(source_path).map_err(git_error)?;
+    let source_commit_source = resolve_branch_commit(&source_repo, source_branch)?;
+    let source_id = source_commit_source.id;
+    crate::git::fork::ensure_object_present(source_path, target_path, source_id)
+        .map_err(|error| TreeError::Other(error.to_string()))?;
+    let repo = gix::open(target_path).map_err(git_error)?;
+    let source_commit = repo
+        .find_commit(source_id)
+        .map_err(|_| TreeError::BranchNotFound)?;
+    let target_commit = resolve_branch_commit(&repo, target_branch)?;
+    branch_diff_commits(&repo, &source_commit, &target_commit)
 }
 
 /// Упорядочивает пару коммитов для сравнения: предок идёт первым,
@@ -928,6 +962,74 @@ mod tests {
         assert_eq!(ordered, (first_s, second_s));
         let same = order_commits(dir.path(), &first.to_string(), &first.to_string()).unwrap();
         assert_eq!(same, (first.to_string(), first.to_string()));
+    }
+
+    #[test]
+    fn cross_repository_branch_diff_copies_source_objects() {
+        let base = tempfile::tempdir().unwrap();
+        let upstream_path = base.path().join("alice/upstream");
+        let fork_path = base.path().join("bob/upstream");
+        let upstream = gix::init_bare(&upstream_path).unwrap();
+        let root = write_commit(&upstream, "root", 100, &[], &[("a.txt", b"root\n")]);
+        let target = write_commit(
+            &upstream,
+            "target",
+            200,
+            &[root],
+            &[("a.txt", b"root\n"), ("upstream.txt", b"u\n")],
+        );
+        upstream
+            .reference(
+                "refs/heads/main",
+                target,
+                gix::refs::transaction::PreviousValue::Any,
+                "",
+            )
+            .unwrap();
+        crate::git::fork::fork_repository(base.path(), "alice", "upstream", "bob", "upstream")
+            .unwrap();
+        let fork = gix::open(&fork_path).unwrap();
+        let feature = write_commit(
+            &fork,
+            "feature",
+            300,
+            &[root],
+            &[("a.txt", b"root\n"), ("fork.txt", b"f\n")],
+        );
+        fork.reference(
+            "refs/heads/feature",
+            feature,
+            gix::refs::transaction::PreviousValue::Any,
+            "",
+        )
+        .unwrap();
+        drop(fork);
+
+        let diff = branch_diff_from_repo(&upstream_path, &fork_path, "feature", "main").unwrap();
+        assert_eq!(diff.merge_base.unwrap().id, root.to_string());
+        assert_eq!(diff.source.id, feature.to_string());
+        assert_eq!(diff.target.id, target.to_string());
+        let changed: Vec<_> = diff
+            .changes
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(changed, vec!["fork.txt"]);
+
+        assert!(matches!(
+            branch_diff_from_repo(&upstream_path, &fork_path, "missing", "main"),
+            Err(TreeError::BranchNotFound)
+        ));
+        assert!(matches!(
+            branch_diff_from_repo(
+                &base.path().join("missing/repo"),
+                &fork_path,
+                "feature",
+                "main"
+            ),
+            Err(TreeError::Other(_))
+        ));
     }
 
     #[test]

@@ -68,23 +68,31 @@
         <textarea id="pull-body" name="body" rows="12" placeholder="Опишите изменения...">{{ body_value }}</textarea>
       </div>
       {% if !is_edit %}
+        <input type="hidden" name="source_owner" value="{{ source_owner_value }}">
+        <input type="hidden" name="source_repo" value="{{ source_repo_value }}">
+        {% if let Some(label) = source_repo_label %}
+          <p class="settings-hint">Источник: <code>{{ label }}</code></p>
+        {% endif %}
         <div class="settings-field">
           <label for="pull-source">Исходная ветка</label>
           <select id="pull-source" name="source_branch" required>
-            {% for b in branches %}
-              <option value="{{ b.name }}"{% if b.source_selected %} selected{% endif %}>{{ b.name }}</option>
+            {% for b in source_branches %}
+              <option value="{{ b.name }}"{% if b.selected %} selected{% endif %}>{{ b.name }}</option>
             {% endfor %}
           </select>
         </div>
         <div class="settings-field">
           <label for="pull-target">Целевая ветка</label>
           <select id="pull-target" name="target_branch" required>
-            {% for b in branches %}
-              <option value="{{ b.name }}"{% if b.target_selected %} selected{% endif %}>{{ b.name }}</option>
+            {% for b in target_branches %}
+              <option value="{{ b.name }}"{% if b.selected %} selected{% endif %}>{{ b.name }}</option>
             {% endfor %}
           </select>
         </div>
       {% else %}
+        {% if let Some(label) = source_repo_label %}
+          <p class="settings-hint">Источник: <code>{{ label }}:{{ source_value }}</code></p>
+        {% endif %}
         <p class="settings-hint">Ветки: <code>{{ source_value }}</code> → <code>{{ target_value }}</code></p>
       {% endif %}
       <div class="settings-actions">

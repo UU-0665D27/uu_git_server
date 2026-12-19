@@ -100,6 +100,8 @@ pub struct PullSummary {
     pub title: String,
     pub author: String,
     pub state: PullState,
+    pub source_owner: String,
+    pub source_repo: String,
     pub source_branch: String,
     pub target_branch: String,
     pub created_at: i64,
@@ -115,6 +117,8 @@ pub struct PullRequest {
     pub body: String,
     pub author: String,
     pub state: PullState,
+    pub source_owner: String,
+    pub source_repo: String,
     pub source_branch: String,
     pub target_branch: String,
     pub created_at: i64,
@@ -188,7 +192,28 @@ pub fn validate_pull_comment_body(raw: &str) -> Result<String, &'static str> {
     Ok(body.to_string())
 }
 
-/// Проверяет и нормализует ветки PR: они должны быть разными.
+/// Проверяет и нормализует ветки PR. В одном репозитории ветки должны
+/// различаться; в разных репозиториях форк-сети совпадение имён допустимо.
+///
+/// # Errors
+///
+/// Возвращает текст ошибки для недопустимого имени или совпадающих веток.
+pub fn validate_pull_branches_for(
+    raw_source: &str,
+    raw_target: &str,
+    same_repository: bool,
+) -> Result<(String, String), &'static str> {
+    let source = crate::mirror::normalize_branch_name(raw_source)
+        .map_err(|_| "Недопустимое имя исходной ветки")?;
+    let target = crate::mirror::normalize_branch_name(raw_target)
+        .map_err(|_| "Недопустимое имя целевой ветки")?;
+    if same_repository && source == target {
+        return Err("Исходная и целевая ветки не должны совпадать");
+    }
+    Ok((source, target))
+}
+
+/// Проверяет и нормализует ветки PR в одном репозитории: они должны быть разными.
 ///
 /// # Errors
 ///
@@ -197,14 +222,7 @@ pub fn validate_pull_branches(
     raw_source: &str,
     raw_target: &str,
 ) -> Result<(String, String), &'static str> {
-    let source = crate::mirror::normalize_branch_name(raw_source)
-        .map_err(|_| "Недопустимое имя исходной ветки")?;
-    let target = crate::mirror::normalize_branch_name(raw_target)
-        .map_err(|_| "Недопустимое имя целевой ветки")?;
-    if source == target {
-        return Err("Исходная и целевая ветки не должны совпадать");
-    }
-    Ok((source, target))
+    validate_pull_branches_for(raw_source, raw_target, true)
 }
 
 /// Может ли пользователь редактировать PR или менять его состояние.
@@ -288,11 +306,20 @@ fn summary_from_document(document: &Document) -> anyhow::Result<PullSummary> {
     let state_raw = required_str(document, "state")?;
     let state = PullState::parse(state_raw)
         .ok_or_else(|| anyhow::anyhow!("Pull request document has unknown state '{state_raw}'"))?;
+    let owner = required_str(document, "owner")?;
+    let repo = required_str(document, "repo")?;
+    let source_owner = document
+        .get_str("source_owner")
+        .unwrap_or(owner)
+        .to_string();
+    let source_repo = document.get_str("source_repo").unwrap_or(repo).to_string();
     Ok(PullSummary {
         number: required_i64(document, "number")?,
         title: required_str(document, "title")?.to_string(),
         author: required_str(document, "author")?.to_string(),
         state,
+        source_owner,
+        source_repo,
         source_branch: required_str(document, "source_branch")?.to_string(),
         target_branch: required_str(document, "target_branch")?.to_string(),
         created_at: required_i64(document, "created_at")?,
@@ -355,6 +382,8 @@ fn pull_from_document(document: &Document) -> anyhow::Result<PullRequest> {
         body: required_str(document, "body")?.to_string(),
         author: summary.author,
         state: summary.state,
+        source_owner: summary.source_owner,
+        source_repo: summary.source_repo,
         source_branch: summary.source_branch,
         target_branch: summary.target_branch,
         created_at: summary.created_at,
@@ -413,6 +442,8 @@ impl PullRequestManager {
         &self,
         owner: &str,
         repo: &str,
+        source_owner: &str,
+        source_repo: &str,
         author: &str,
         title: &str,
         body: &str,
@@ -425,6 +456,8 @@ impl PullRequestManager {
             "_id": ObjectId::new(),
             "owner": owner,
             "repo": repo,
+            "source_owner": source_owner,
+            "source_repo": source_repo,
             "number": number,
             "title": title,
             "body": body,
@@ -734,6 +767,14 @@ impl PullRequestManager {
         repo: &str,
         new_owner: &str,
     ) -> anyhow::Result<()> {
+        // Сначала обновляем ссылки PR из других репозиториев, где этот
+        // репозиторий является источником (включая PR самого репозитория).
+        self.pulls()
+            .update_many(
+                doc! { "source_owner": owner, "source_repo": repo },
+                doc! { "$set": { "source_owner": new_owner } },
+            )
+            .await?;
         self.pulls()
             .update_many(
                 doc! { "owner": owner, "repo": repo },
@@ -786,6 +827,10 @@ mod tests {
         assert!(validate_pull_branches("main", "main").is_err());
         assert!(validate_pull_branches("bad branch", "main").is_err());
         assert!(validate_pull_branches("", "main").is_err());
+        assert_eq!(
+            validate_pull_branches_for("main", "main", false).unwrap(),
+            ("main".to_string(), "main".to_string())
+        );
     }
 
     #[test]

@@ -7,7 +7,8 @@ use uu_git_server::web::gui::templates::{
     AdminOrgView, AdminRepoView, AdminTemplate, AdminUserView, BlobTemplate, BranchOptionView,
     Breadcrumb, CommitDiffTemplate, CommitEntryView, CommitRefView, CommitSignatureView,
     CommitsTemplate, CompareTemplate, DashboardTemplate, DiffHunkView, DiffLineView,
-    DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, IssueCommentFormTemplate,
+    DiffSummaryView, ErrorTemplate, FileDiffView, FileEntryView, ForkFormTemplate, ForkLinkView,
+    IssueCommentFormTemplate,
     IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate, IssueTabView,
     IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate, MirrorView, OrganizationCardView,
     OrganizationMemberView, OrganizationSettingsMemberView, OrganizationSettingsTemplate,
@@ -400,6 +401,16 @@ fn fuzz_repo_view(input: &str) {
         ssh_url: raw.clone(),
         public_http_url: raw.clone(),
         public_ssh_url: raw.clone(),
+        fork_url: raw.clone(),
+        upstream_pull_url: Some(raw.clone()),
+        forked_from: Some(ForkLinkView {
+            path: raw.clone(),
+            url: raw.clone(),
+        }),
+        forks: vec![ForkLinkView {
+            path: raw.clone(),
+            url: raw.clone(),
+        }],
     }
     .render_or_500();
     assert_escaped(&repo_view, &raw, &escaped, "repository page");
@@ -797,6 +808,8 @@ fn fuzz_pull(input: &str) {
         is_merged: false,
         source_branch: raw.clone(),
         target_branch: raw.clone(),
+        source_repo_label: Some(raw.clone()),
+        source_repo_url: Some(raw.clone()),
         created_label: raw.clone(),
         updated_label: raw.clone(),
         closed_note: Some(raw.clone()),
@@ -861,10 +874,16 @@ fn fuzz_pull_form(input: &str) {
         body_value: raw.clone(),
         source_value: raw.clone(),
         target_value: raw.clone(),
-        branches: vec![PullBranchOptionView {
+        source_owner_value: raw.clone(),
+        source_repo_value: raw.clone(),
+        source_repo_label: Some(raw.clone()),
+        source_branches: vec![PullBranchOptionView {
             name: raw.clone(),
-            source_selected: true,
-            target_selected: false,
+            selected: true,
+        }],
+        target_branches: vec![PullBranchOptionView {
+            name: raw.clone(),
+            selected: false,
         }],
         error: Some(raw.clone()),
         pulls_url: raw.clone(),
@@ -873,6 +892,25 @@ fn fuzz_pull_form(input: &str) {
     }
     .render_or_500();
     assert_escaped(&form, &raw, &escaped, "pull form page");
+}
+
+fn fuzz_fork_form(input: &str) {
+    let Payload { raw, escaped } = Payload::new(input);
+    let form = ForkFormTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        owners: vec![raw.clone()],
+        name_value: raw.clone(),
+        action_url: raw.clone(),
+        cancel_url: raw.clone(),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&form, &raw, &escaped, "fork form page");
 }
 
 fn fuzz_pull_comment_form(input: &str) {
@@ -963,7 +1001,7 @@ fn fuzz_user_settings(input: &str) {
 
 /// Первый байт входа — номер сценария (по модулю `CASE_COUNT`), остальные
 /// байты — UTF-8-строка-нагрузка для одного выбранного шаблона.
-const CASE_COUNT: u8 = 24;
+const CASE_COUNT: u8 = 25;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, payload)) = data.split_first() else {
@@ -1001,6 +1039,7 @@ fuzz_target!(|data: &[u8]| {
         21 => fuzz_pull(input),
         22 => fuzz_pull_form(input),
         23 => fuzz_pull_comment_form(input),
+        24 => fuzz_fork_form(input),
         _ => {}
     }
 });
