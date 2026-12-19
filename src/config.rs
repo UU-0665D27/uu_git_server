@@ -27,14 +27,30 @@ pub struct GpgConfig {
     /// Пустой список отключает внешний поиск ключей.
     #[serde(default = "default_gpg_keyservers")]
     pub keyservers: Vec<String>,
+    /// Прокси для запросов к keyserver'ам.
+    #[serde(default)]
+    pub proxy: GpgProxyConfig,
 }
 
 impl Default for GpgConfig {
     fn default() -> Self {
         Self {
             keyservers: default_gpg_keyservers(),
+            proxy: GpgProxyConfig::default(),
         }
     }
+}
+
+/// Настройки прокси для HTTP-запросов к GPG keyserver'ам.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct GpgProxyConfig {
+    /// Использовать ли прокси. При `false` запросы идут напрямую.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Прокси в порядке приоритета: `http://...`, `https://...`,
+    /// `socks4://...`, `socks4a://...`, `socks5://...`, `socks5h://...`.
+    #[serde(default)]
+    pub urls: Vec<String>,
 }
 
 /// Аккаунт администратора, создаваемый при старте, если его ещё нет.
@@ -184,6 +200,14 @@ const fn default_true() -> bool {
 
 fn default_gpg_keyservers() -> Vec<String> {
     vec![
+        //        "hkp://pgp.circl.lu".to_string(),
+        //        "hkp://pks.gpg.cz".to_string(),
+        //        "hkp://minsky.surfnet.nl".to_string(),
+        //        "hkp://keyserver.pramberger.at".to_string(),
+        //        "hkp://pgp.cns.ualberta.ca".to_string(),
+        "https://keyserver.pgp.com".to_string(),
+        "http://gpg-keyserver.de".to_string(),
+        "https://pgp.surfnet.nl".to_string(),
         "https://keys.openpgp.org".to_string(),
         "https://keyserver.ubuntu.com".to_string(),
     ]
@@ -266,10 +290,15 @@ mod tests {
         assert_eq!(
             cfg.gpg.keyservers,
             vec![
+                "https://keyserver.pgp.com".to_string(),
+                "http://gpg-keyserver.de".to_string(),
+                "https://pgp.surfnet.nl".to_string(),
                 "https://keys.openpgp.org".to_string(),
                 "https://keyserver.ubuntu.com".to_string()
             ]
         );
+        assert!(!cfg.gpg.proxy.enabled);
+        assert_eq!(cfg.gpg.proxy.urls, Vec::<String>::new());
     }
 
     #[test]
@@ -306,6 +335,10 @@ mod tests {
 
             [gpg]
             keyservers = ["https://keys.example.test", "http://127.0.0.1:11371"]
+
+            [gpg.proxy]
+            enabled = true
+            urls = ["socks5h://127.0.0.1:1080", "http://127.0.0.1:3128"]
             "#,
         )
         .unwrap();
@@ -329,6 +362,14 @@ mod tests {
             vec![
                 "https://keys.example.test".to_string(),
                 "http://127.0.0.1:11371".to_string()
+            ]
+        );
+        assert!(cfg.gpg.proxy.enabled);
+        assert_eq!(
+            cfg.gpg.proxy.urls,
+            vec![
+                "socks5h://127.0.0.1:1080".to_string(),
+                "http://127.0.0.1:3128".to_string()
             ]
         );
     }

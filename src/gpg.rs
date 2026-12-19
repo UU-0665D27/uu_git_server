@@ -19,7 +19,7 @@ use pgp::{
 };
 use ssh_key::{HashAlg, PublicKey as SshPublicKey, SshSig};
 
-pub use keyserver::{FetchedKey, load_saved_keys, lookup_key, save_fetched_key};
+pub use keyserver::{FetchedKey, load_saved_keys, lookup_key, queue_key_lookup, save_fetched_key};
 
 /// Максимальный размер принимаемого armored-ключа.
 const MAX_KEY_BYTES: usize = 64 * 1024;
@@ -212,6 +212,11 @@ pub enum SignatureStatus {
     },
     /// Подпись сделана ключом, которого нет у зарегистрированных пользователей.
     Unknown {
+        /// Fingerprint или Key ID из подписи, если его удалось извлечь.
+        signer: Option<String>,
+    },
+    /// Ключ для подписи ещё загружается в фоне с keyserver'ов.
+    Pending {
         /// Fingerprint или Key ID из подписи, если его удалось извлечь.
         signer: Option<String>,
     },

@@ -7,7 +7,7 @@ use crate::{
     auth::User,
     config::Config,
     git::create_bare_repo::create_bare_repo,
-    gpg::{CommitSignature, GpgKeyInfo, KeyRing, SignatureStatus, parse_public_key},
+    gpg::{CommitSignature, GpgKeyInfo, KeyRing, SignatureStatus, SignerId, parse_public_key},
     issues::{
         Issue, IssueComment, IssueManager, IssueState, can_edit_comment_as, can_modify_issue_as,
         parse_comment_id, validate_comment_body, validate_issue_fields,
@@ -55,7 +55,7 @@ use gix::bstr::ByteSlice;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fmt::Write as _,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -2551,6 +2551,7 @@ fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
                 is_valid: true,
                 is_unknown: false,
                 is_known_untrusted: false,
+                is_pending: false,
                 label: "подпись верна".to_string(),
                 detail,
             }
@@ -2573,6 +2574,7 @@ fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
                 is_valid: false,
                 is_unknown: false,
                 is_known_untrusted: true,
+                is_pending: false,
                 label: "ключ известен, но не доверен платформе".to_string(),
                 detail,
             }
@@ -2593,7 +2595,26 @@ fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
                 is_valid: false,
                 is_unknown: true,
                 is_known_untrusted: false,
+                is_pending: false,
                 label: "подпись неизвестна".to_string(),
+                detail,
+            }
+        }
+        SignatureStatus::Pending { signer } => {
+            let detail = signer.map_or_else(
+                || "ключ поставлен в очередь фоновой загрузки с keyserver'ов".to_string(),
+                |signer| {
+                    format!(
+                        "ключ {signer} поставлен в очередь фоновой загрузки с keyserver'ов; обновите страницу позже"
+                    )
+                },
+            );
+            CommitSignatureView {
+                is_valid: false,
+                is_unknown: false,
+                is_known_untrusted: false,
+                is_pending: true,
+                label: "ключ на очереди загрузки".to_string(),
                 detail,
             }
         }
@@ -2601,10 +2622,28 @@ fn commit_signature_view(status: SignatureStatus) -> CommitSignatureView {
             is_valid: false,
             is_unknown: false,
             is_known_untrusted: false,
+            is_pending: false,
             label: "подпись неверна".to_string(),
             detail: reason,
         },
     }
+}
+
+fn verified_signature_status(
+    keyring: &KeyRing,
+    signature: &CommitSignature,
+    pending: &HashSet<SignerId>,
+) -> SignatureStatus {
+    let status = keyring.verify(signature);
+    if matches!(status, SignatureStatus::Unknown { .. })
+        && let Some(signer) = keyring.unresolved_signer(signature)
+        && pending.contains(&signer)
+    {
+        return SignatureStatus::Pending {
+            signer: signer.display(),
+        };
+    }
+    status
 }
 
 fn commit_entry_view(
@@ -2612,16 +2651,16 @@ fn commit_entry_view(
     repo: &str,
     commit: CommitSummary,
     keyring: &KeyRing,
+    pending: &HashSet<SignerId>,
 ) -> CommitEntryView {
     let summary = if commit.summary.is_empty() {
         "(без сообщения)".to_string()
     } else {
         commit.summary
     };
-    let signature = commit
-        .signature
-        .as_ref()
-        .map(|signature| commit_signature_view(keyring.verify(signature)));
+    let signature = commit.signature.as_ref().map(|signature| {
+        commit_signature_view(verified_signature_status(keyring, signature, pending))
+    });
     let full_message = commit.message.contains('\n').then_some(commit.message);
     let id = commit.id;
     let url = format!("/repo/{owner}/{repo}/commit/{id}");
@@ -2675,17 +2714,18 @@ fn unresolved_signers(
 }
 
 /// Подтягивает ключи авторов подписей, которых нет среди сохранённых
-/// GPG-ключей пользователей: сначала из MongoDB (ранее скачанные с
-/// keyserver'ов), затем с самих keyserver'ов. Найденные ключи помечаются как
-/// известные, но не доверенные платформе, и сохраняются в MongoDB.
+/// GPG-ключей пользователей: ранее скачанные ключи загружаются из MongoDB,
+/// а отсутствующие ставятся в фоновую очередь на keyserver'ы без ожидания
+/// сетевого ответа. Возвращает отправителей, для которых загрузка ожидается.
 async fn enrich_keyring_with_keyservers(
     config: &Config,
     keyring: &mut KeyRing,
     signatures: &[&CommitSignature],
-) {
+) -> HashSet<SignerId> {
+    let mut pending = HashSet::new();
     let signers = unresolved_signers(keyring, signatures);
     if signers.is_empty() {
-        return;
+        return pending;
     }
 
     match crate::gpg::load_saved_keys(&crate::db::get(), &signers).await {
@@ -2703,44 +2743,18 @@ async fn enrich_keyring_with_keyservers(
     }
 
     if config.gpg.keyservers.is_empty() {
-        return;
+        return pending;
     }
-    let signers = unresolved_signers(keyring, signatures);
-    if signers.is_empty() {
-        return;
-    }
-
-    let mut tasks = tokio::task::JoinSet::new();
-    for signer in signers {
-        let keyservers = config.gpg.keyservers.clone();
-        tasks.spawn(async move {
-            let fetched = crate::gpg::lookup_key(&keyservers, &signer).await;
-            (signer, fetched)
-        });
-    }
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok((signer, Some(fetched))) => {
-                if keyring.add_keyserver_key(&fetched.armored, &fetched.source, &signer) {
-                    if let Err(error) =
-                        crate::gpg::save_fetched_key(&crate::db::get(), &fetched, &signer).await
-                    {
-                        warn!(
-                            "Failed to save GPG key from {} to MongoDB: {error}",
-                            fetched.source
-                        );
-                    }
-                } else {
-                    warn!(
-                        "Fetched GPG key from {} did not match signer or was already known",
-                        fetched.source
-                    );
-                }
-            }
-            Ok((_, None)) => {}
-            Err(error) => warn!("GPG keyserver lookup task failed: {error}"),
+    for signer in unresolved_signers(keyring, signatures) {
+        if crate::gpg::queue_key_lookup(
+            config.gpg.keyservers.clone(),
+            config.gpg.proxy.clone(),
+            signer.clone(),
+        ) {
+            pending.insert(signer);
         }
     }
+    pending
 }
 
 fn diff_hunks_view(hunks: Vec<crate::web::gui::diff::DiffHunk>) -> Vec<DiffHunkView> {
@@ -2898,18 +2912,20 @@ async fn render_repo_commits(
     let empty = current_branch.is_none();
     let needs_keyring = view.commits.iter().any(|commit| commit.signature.is_some());
     let mut keyring = load_keyring(needs_keyring).await;
-    if needs_keyring {
+    let pending = if needs_keyring {
         let signatures: Vec<&CommitSignature> = view
             .commits
             .iter()
             .filter_map(|commit| commit.signature.as_ref())
             .collect();
-        enrich_keyring_with_keyservers(config, &mut keyring, &signatures).await;
-    }
+        enrich_keyring_with_keyservers(config, &mut keyring, &signatures).await
+    } else {
+        HashSet::new()
+    };
     let commits = view
         .commits
         .into_iter()
-        .map(|commit| commit_entry_view(owner, repo, commit, &keyring))
+        .map(|commit| commit_entry_view(owner, repo, commit, &keyring, &pending))
         .collect();
     let prev_url = view.has_prev.then(|| {
         branch_url(
@@ -3014,14 +3030,14 @@ async fn render_commit_diff(
         ..
     } = load_page_chrome(owner, &repo_path, username.as_deref(), &metadata).await;
     let mut keyring = load_keyring(diff.commit.signature.is_some()).await;
-    if let Some(signature) = diff.commit.signature.as_ref() {
-        enrich_keyring_with_keyservers(config, &mut keyring, &[signature]).await;
-    }
-    let signature = diff
-        .commit
-        .signature
-        .as_ref()
-        .map(|signature| commit_signature_view(keyring.verify(signature)));
+    let pending = if let Some(signature) = diff.commit.signature.as_ref() {
+        enrich_keyring_with_keyservers(config, &mut keyring, &[signature]).await
+    } else {
+        HashSet::new()
+    };
+    let signature = diff.commit.signature.as_ref().map(|signature| {
+        commit_signature_view(verified_signature_status(&keyring, signature, &pending))
+    });
     let summary = commit_display_summary(&diff.commit.summary);
     let message = if diff.commit.message.is_empty() {
         "(без сообщения)".to_string()
@@ -6289,6 +6305,22 @@ mod tests {
         assert!(
             ssh.detail
                 .contains("SHA256:EYcjltcfKB3+pxRX5ZAOEI6gtJkJOX0l+qT6v22B9+I")
+        );
+    }
+
+    #[test]
+    fn formats_pending_signature_badge() {
+        let view = commit_signature_view(SignatureStatus::Pending {
+            signer: Some("B7D1 25CD 8530 15B6 2989 34D7 3412 B8C3 1C7D F3DF".to_string()),
+        });
+        assert!(view.is_pending);
+        assert!(!view.is_valid);
+        assert!(!view.is_unknown);
+        assert!(!view.is_known_untrusted);
+        assert_eq!(view.label, "ключ на очереди загрузки");
+        assert!(
+            view.detail
+                .contains("B7D1 25CD 8530 15B6 2989 34D7 3412 B8C3 1C7D F3DF")
         );
     }
 

@@ -234,11 +234,14 @@ pub struct BlobTemplate {
 
 /// Статус GPG/SSH-подписи коммита для списка истории.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CommitSignatureView {
     pub is_valid: bool,
     pub is_unknown: bool,
     /// Ключ найден (на keyserver или внутри SSH-подписи), но не доверен платформе.
     pub is_known_untrusted: bool,
+    /// Ключ поставлен в очередь фоновой загрузки с keyserver'а.
+    pub is_pending: bool,
     pub label: String,
     pub detail: String,
 }
@@ -1126,6 +1129,7 @@ mod tests {
                     is_valid: false,
                     is_unknown: true,
                     is_known_untrusted: false,
+                    is_pending: false,
                     label: payload.to_string(),
                     detail: payload.to_string(),
                 }),
@@ -1201,6 +1205,7 @@ mod tests {
                 is_valid: true,
                 is_unknown: false,
                 is_known_untrusted: false,
+                is_pending: false,
                 label: payload.to_string(),
                 detail: payload.to_string(),
             }),
