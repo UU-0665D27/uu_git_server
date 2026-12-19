@@ -1,0 +1,192 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      {% if let Some(u) = user %}
+        <a class="top-user" href="/settings" title="Настройки пользователя">
+          <span class="mini-avatar">{{ avatar_initial }}</span>
+          {{ u }}
+        </a>
+        {% if is_admin %}
+          <a class="btn btn-sm" href="/admin">Админка</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0">
+          <button type="submit" class="btn btn-sm">Выйти</button>
+        </form>
+      {% else %}
+        <a class="btn btn-sm" href="/login">Войти</a>
+        <a class="btn btn-primary btn-sm" href="/register">Регистрация</a>
+      {% endif %}
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <a href="{{ pulls_url }}">Pull requests</a>
+    <span>/</span>
+    <span>#{{ number }}</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ title }} <span class="issue-number">#{{ number }}</span></h1>
+      <span class="issue-badge {{ state_class }}">{{ state_label }}</span>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if can_merge %}
+        <form method="post" action="{{ merge_action }}" style="margin:0" onsubmit="return confirm('Слить pull request?')">
+          <button type="submit" class="btn btn-primary btn-sm">Слить</button>
+        </form>
+      {% endif %}
+      {% if can_modify && !is_merged %}
+        <form method="post" action="{{ state_action }}" style="margin:0">
+          <input type="hidden" name="state" value="{% if is_open %}closed{% else %}open{% endif %}">
+          <button type="submit" class="btn btn-sm">{% if is_open %}Закрыть{% else %}Переоткрыть{% endif %}</button>
+        </form>
+      {% endif %}
+      {% if can_edit %}
+        <a class="btn btn-sm" href="{{ edit_url }}">Редактировать</a>
+      {% endif %}
+      {% if is_owner || is_admin %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    <div class="subbar-actions">
+      <a class="btn btn-sm" href="{{ files_url }}">Файлы</a>
+      <a class="btn btn-sm" href="{{ history_url }}">История</a>
+      {% if issues_enabled %}
+        <a class="btn btn-sm" href="{{ issues_url }}">Issues</a>
+      {% endif %}
+      <a class="btn btn-sm" href="{{ pulls_url }}">Pull requests</a>
+    </div>
+  </div>
+
+  {% if let Some(msg) = message %}
+    <div class="flash flash-success">{{ msg }}</div>
+  {% endif %}
+  {% if let Some(err) = error %}
+    <div class="flash flash-error">{{ err }}</div>
+  {% endif %}
+
+  <div class="issue-meta-line">
+    {{ author }} создал {{ created_label }} · обновлён {{ updated_label }}
+    · <code>{{ source_branch }}</code> → <code>{{ target_branch }}</code>
+    {% if let Some(note) = closed_note %} · {{ note }}{% endif %}
+    {% if let Some(note) = merged_note %} · {{ note }}{% endif %}
+  </div>
+
+  {% if is_merged %}
+    <div class="flash flash-success">
+      Pull request слит{% if let Some(short) = merged_commit_short %} в коммите
+      {% if let Some(url) = merged_commit_url %}<a href="{{ url }}"><code>{{ short }}</code></a>{% else %}<code>{{ short }}</code>{% endif %}{% endif %}.
+    </div>
+  {% endif %}
+
+  <article class="issue-card">
+    <div class="issue-card-head">
+      <span class="mini-avatar">{{ author_initial }}</span>
+      <strong>{{ author }}</strong>
+      <span class="issue-card-date">{{ created_label }}</span>
+    </div>
+    {% if body.is_empty() %}
+      <p class="settings-hint">Описание не заполнено.</p>
+    {% else %}
+      <div class="issue-card-body">{{ body }}</div>
+    {% endif %}
+  </article>
+
+  <section class="pull-changes">
+    <h2>Изменения <span class="counter">{{ changes.total_files }}</span></h2>
+    {% include "gui/diff_changes.html" %}
+  </section>
+
+  <section class="issue-comments">
+    <h2>Комментарии <span class="counter">{{ comments.len() }}</span></h2>
+    {% for c in comments %}
+      <article class="issue-card issue-comment" id="comment-{{ c.id }}">
+        <div class="issue-card-head issue-comment-head">
+          <span class="mini-avatar">{{ c.author_initial }}</span>
+          <strong>{{ c.author }}</strong>
+          <span class="issue-card-date">{{ c.created_label }}</span>
+          {% if let Some(edited) = c.edited_label %}
+            <span class="comment-edited" title="Комментарий был изменён">{{ edited }}</span>
+          {% endif %}
+          {% if c.can_edit %}
+            <a class="btn btn-sm comment-edit-link" href="{{ c.edit_url }}">Редактировать</a>
+            <form method="post" action="{{ c.delete_url }}" style="margin:0" onsubmit="return confirm('Удалить комментарий?')">
+              <button type="submit" class="btn btn-sm comment-delete-link">Удалить</button>
+            </form>
+          {% endif %}
+        </div>
+        <div class="issue-card-body">{{ c.body }}</div>
+        {% if !c.revisions.is_empty() %}
+          <details class="comment-diff">
+            <summary class="comment-diff-tab">Diff изменений <span class="counter">{{ c.revisions.len() }}</span></summary>
+            <div class="comment-diff-body">
+              {% for r in c.revisions %}
+                <div class="comment-revision">
+                  <div class="comment-revision-head">
+                    <span>Изменение {{ r.number }}</span>
+                    <span>{{ r.edited_by }} · {{ r.edited_label }}</span>
+                    <span class="diff-stat">
+                      <span class="diff-stat-add">+{{ r.additions }}</span>
+                      <span class="diff-stat-del">−{{ r.deletions }}</span>
+                    </span>
+                  </div>
+                  {% if r.truncated %}
+                    <div class="diff-notice">Показаны первые строки diff.</div>
+                  {% endif %}
+                  {% if !r.hunks.is_empty() %}
+                    <div class="diff-body">
+                      {% for hunk in r.hunks %}
+                        <div class="diff-hunk">
+                          <div class="diff-hunk-header">{{ hunk.header }}</div>
+                          {% for line in hunk.lines %}
+                            <div class="diff-line diff-line-{{ line.kind_class }}">
+                              <span class="diff-lineno">{{ line.old_line }}</span>
+                              <span class="diff-lineno">{{ line.new_line }}</span>
+                              <span class="diff-sign">{{ line.sign }}</span>
+                              <span class="diff-text">{{ line.text }}</span>
+                            </div>
+                          {% endfor %}
+                        </div>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </div>
+              {% endfor %}
+            </div>
+          </details>
+        {% endif %}
+      </article>
+    {% endfor %}
+  </section>
+
+  {% if let Some(_) = user %}
+    <form class="issue-comment-form" method="post" action="{{ comment_action }}">
+      <h2>Добавить комментарий</h2>
+      <textarea name="body" rows="5" required maxlength="20000" placeholder="Ваш комментарий..."></textarea>
+      <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">Отправить</button>
+      </div>
+    </form>
+  {% else %}
+    <p class="settings-hint"><a href="/login">Войдите</a>, чтобы оставить комментарий.</p>
+  {% endif %}
+</div>
+{% endblock %}

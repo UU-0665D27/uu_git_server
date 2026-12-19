@@ -18,6 +18,11 @@ use crate::{
         is_owner_manager, resolve_owner_name, validate_avatar_url, validate_description,
         validate_display_name, validate_organization_name,
     },
+    pull_requests::{
+        PullComment, PullRequest, PullRequestManager, PullState, can_edit_pull_comment_as,
+        can_merge_pull, can_modify_pull_as, validate_pull_branches, validate_pull_comment_body,
+        validate_pull_fields,
+    },
     repo_meta::{MirrorConfig, RepositoryMetadata, RepositoryMetadataManager, Visibility},
     validate::{is_valid_repo_name, is_valid_username},
     web::gui::{
@@ -35,9 +40,10 @@ use crate::{
             IssueFormTemplate, IssueTabView, IssueTemplate, IssuesTemplate, LanguageView,
             LoginTemplate, MirrorView, OrganizationCardView, OrganizationMemberView,
             OrganizationSettingsMemberView, OrganizationSettingsTemplate, OrganizationTemplate,
-            OrganizationsTemplate, RegisterTemplate, RenderOr500, RepoActionView, RepoEntry,
-            RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
-            format_time_label, format_updated_label,
+            OrganizationsTemplate, PullBranchOptionView, PullCommentFormTemplate, PullEntryView,
+            PullFormTemplate, PullTabView, PullTemplate, PullsTemplate, RegisterTemplate,
+            RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate, SettingsTemplate,
+            UpstreamBranchView, UserSettingsTemplate, format_time_label, format_updated_label,
         },
     },
 };
@@ -85,6 +91,7 @@ pub async fn build_router(config: &Config) -> anyhow::Result<Router> {
         .route("/repo/{owner}/{repo}", get(repo_view))
         .route("/repo/{owner}/{repo}/commits", get(repo_commits))
         .merge(issue_routes())
+        .merge(pull_request_routes())
         .route("/repo/{owner}/{repo}/commit/{rev}", get(repo_commit_view))
         .route(
             "/repo/{owner}/{repo}/commit/{rev}/diff",
@@ -187,6 +194,40 @@ fn issue_routes() -> Router<Config> {
         .route(
             "/repo/{owner}/{repo}/issues/{number}/state",
             post(issue_state_submit),
+        )
+}
+
+fn pull_request_routes() -> Router<Config> {
+    Router::new()
+        .route(
+            "/repo/{owner}/{repo}/pulls",
+            get(pulls_list).post(pull_create_submit),
+        )
+        .route("/repo/{owner}/{repo}/pulls/new", get(pull_new_form))
+        .route("/repo/{owner}/{repo}/pulls/{number}", get(pull_view))
+        .route(
+            "/repo/{owner}/{repo}/pulls/{number}/edit",
+            get(pull_edit_form).post(pull_edit_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/pulls/{number}/comments",
+            post(pull_comment_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/pulls/{number}/comments/{comment_id}/edit",
+            get(pull_comment_edit_form).post(pull_comment_edit_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/pulls/{number}/comments/{comment_id}/delete",
+            post(pull_comment_delete_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/pulls/{number}/state",
+            post(pull_state_submit),
+        )
+        .route(
+            "/repo/{owner}/{repo}/pulls/{number}/merge",
+            post(pull_merge_submit),
         )
 }
 
@@ -2821,18 +2862,21 @@ fn comment_edited_label(comment: &IssueComment, now_ts: i64) -> Option<String> {
     ))
 }
 
-fn comment_revision_views(comment: &IssueComment, now_ts: i64) -> Vec<IssueCommentRevisionView> {
-    let mut views = Vec::with_capacity(comment.revisions.len());
-    for (index, revision) in comment.revisions.iter().enumerate() {
-        let new_body = comment
-            .revisions
+fn comment_revision_views_from(
+    body: &str,
+    revisions: &[(&str, &str, i64)],
+    now_ts: i64,
+) -> Vec<IssueCommentRevisionView> {
+    let mut views = Vec::with_capacity(revisions.len());
+    for (index, &(old_body, editor, edited_at)) in revisions.iter().enumerate() {
+        let new_body = revisions
             .get(index + 1)
-            .map_or(comment.body.as_str(), |next| next.body.as_str());
-        let diff = crate::web::gui::diff::text_diff_lines(&revision.body, new_body);
+            .map_or(body, |&(next_body, _, _)| next_body);
+        let diff = crate::web::gui::diff::text_diff_lines(old_body, new_body);
         views.push(IssueCommentRevisionView {
             number: index + 1,
-            edited_by: revision.edited_by.clone(),
-            edited_label: format_time_label(revision.edited_at, now_ts),
+            edited_by: editor.to_string(),
+            edited_label: format_time_label(edited_at, now_ts),
             additions: diff.additions,
             deletions: diff.deletions,
             truncated: diff.truncated,
@@ -2840,6 +2884,21 @@ fn comment_revision_views(comment: &IssueComment, now_ts: i64) -> Vec<IssueComme
         });
     }
     views
+}
+
+fn comment_revision_views(comment: &IssueComment, now_ts: i64) -> Vec<IssueCommentRevisionView> {
+    let revisions: Vec<_> = comment
+        .revisions
+        .iter()
+        .map(|revision| {
+            (
+                revision.body.as_str(),
+                revision.edited_by.as_str(),
+                revision.edited_at,
+            )
+        })
+        .collect();
+    comment_revision_views_from(&comment.body, &revisions, now_ts)
 }
 
 fn commit_display_summary(summary: &str) -> String {
@@ -4214,6 +4273,1251 @@ async fn issue_edit_submit(
     }
 }
 
+// -------------------- Pull requests --------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullFilter {
+    Open,
+    Merged,
+    Closed,
+    All,
+}
+
+impl PullFilter {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("merged") => Self::Merged,
+            Some("closed") => Self::Closed,
+            Some("all") => Self::All,
+            _ => Self::Open,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+            Self::All => "all",
+        }
+    }
+
+    const fn state(self) -> Option<PullState> {
+        match self {
+            Self::Open => Some(PullState::Open),
+            Self::Merged => Some(PullState::Merged),
+            Self::Closed => Some(PullState::Closed),
+            Self::All => None,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PullsQuery {
+    state: Option<String>,
+    page: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PullQuery {
+    saved: Option<String>,
+    err: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullForm {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    source_branch: String,
+    #[serde(default)]
+    target_branch: String,
+}
+
+fn render_pull_not_found() -> Response {
+    render_error_page(
+        StatusCode::NOT_FOUND,
+        "Pull request не найден",
+        "Pull request not found",
+    )
+}
+
+fn render_forbidden_pull_action() -> Response {
+    render_error_page(
+        StatusCode::FORBIDDEN,
+        "Доступ запрещён",
+        "You cannot modify this pull request",
+    )
+}
+
+fn pull_list_url(owner: &str, repo: &str, filter: PullFilter, page: i64) -> String {
+    let mut url = format!("/repo/{owner}/{repo}/pulls?state={}", filter.as_str());
+    if page > 1 {
+        let _ = write!(url, "&page={page}");
+    }
+    url
+}
+
+fn pull_message(saved: Option<&str>) -> Option<String> {
+    match saved {
+        Some("created") => Some("Pull request создан".to_string()),
+        Some("comment") => Some("Комментарий добавлен".to_string()),
+        Some("state") => Some("Статус pull request обновлён".to_string()),
+        Some("edited") => Some("Pull request обновлён".to_string()),
+        Some("comment_edited") => Some("Комментарий изменён".to_string()),
+        Some("comment_unchanged") => Some("Комментарий не изменён".to_string()),
+        Some("comment_deleted") => Some("Комментарий удалён".to_string()),
+        Some("merged") => Some("Pull request слит".to_string()),
+        _ => None,
+    }
+}
+
+fn pull_redirect(
+    owner: &str,
+    repo: &str,
+    number: i64,
+    saved: Option<&str>,
+    err: Option<&str>,
+) -> Response {
+    let mut url = format!("/repo/{owner}/{repo}/pulls/{number}");
+    if let Some(saved) = saved {
+        url.push_str("?saved=");
+        url.push_str(&utf8_percent_encode(saved, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    Redirect::to(&url).into_response()
+}
+
+fn pull_comment_redirect(
+    owner: &str,
+    repo: &str,
+    number: i64,
+    comment_id: &str,
+    saved: Option<&str>,
+    err: Option<&str>,
+) -> Response {
+    let mut url = format!("/repo/{owner}/{repo}/pulls/{number}");
+    if let Some(saved) = saved {
+        url.push_str("?saved=");
+        url.push_str(&utf8_percent_encode(saved, NON_ALPHANUMERIC).to_string());
+    } else if let Some(err) = err {
+        let trimmed: String = err.chars().take(300).collect();
+        url.push_str("?err=");
+        url.push_str(&utf8_percent_encode(&trimmed, NON_ALPHANUMERIC).to_string());
+    }
+    let _ = write!(url, "#comment-{comment_id}");
+    Redirect::to(&url).into_response()
+}
+
+fn build_pull_tabs(
+    owner: &str,
+    repo: &str,
+    active: PullFilter,
+    counts: crate::pull_requests::PullCounts,
+) -> Vec<PullTabView> {
+    vec![
+        PullTabView {
+            label: "Открытые".to_string(),
+            url: pull_list_url(owner, repo, PullFilter::Open, 1),
+            count: counts.open,
+            active: active == PullFilter::Open,
+        },
+        PullTabView {
+            label: "Слитые".to_string(),
+            url: pull_list_url(owner, repo, PullFilter::Merged, 1),
+            count: counts.merged,
+            active: active == PullFilter::Merged,
+        },
+        PullTabView {
+            label: "Закрытые".to_string(),
+            url: pull_list_url(owner, repo, PullFilter::Closed, 1),
+            count: counts.closed,
+            active: active == PullFilter::Closed,
+        },
+        PullTabView {
+            label: "Все".to_string(),
+            url: pull_list_url(owner, repo, PullFilter::All, 1),
+            count: counts.total(),
+            active: active == PullFilter::All,
+        },
+    ]
+}
+
+async fn can_modify_pull_for(
+    owner: &str,
+    username: &str,
+    collaborators: &[String],
+    author: &str,
+) -> bool {
+    let db = crate::db::get();
+    let admin = is_admin(username).await;
+    let org_staff = is_organization_member(&db, owner, username).await;
+    can_modify_pull_as(
+        Some(username),
+        owner,
+        collaborators,
+        author,
+        admin,
+        org_staff,
+    )
+}
+
+async fn can_edit_pull_comment_for(
+    owner: &str,
+    username: &str,
+    collaborators: &[String],
+    comment_author: &str,
+) -> bool {
+    let db = crate::db::get();
+    let admin = is_admin(username).await;
+    let org_staff = is_organization_member(&db, owner, username).await;
+    can_edit_pull_comment_as(
+        Some(username),
+        owner,
+        collaborators,
+        comment_author,
+        admin,
+        org_staff,
+    )
+}
+
+async fn can_merge_pull_for(owner: &str, username: &str) -> bool {
+    let db = crate::db::get();
+    let admin = is_admin(username).await;
+    let org_staff = is_organization_member(&db, owner, username).await;
+    can_merge_pull(Some(username), owner, org_staff, admin)
+}
+
+async fn load_pull_for_read(
+    config: &Config,
+    owner: &str,
+    repo: &str,
+    username: Option<&str>,
+    raw_number: &str,
+) -> Result<(RepositoryMetadata, PullRequest), Response> {
+    let metadata = ensure_read_access(config, owner, repo, username).await?;
+    let Some(number) = parse_issue_number(raw_number) else {
+        return Err(render_pull_not_found());
+    };
+    let manager = PullRequestManager::new(crate::db::get());
+    match manager.get(owner, repo, number).await {
+        Ok(Some(pull)) => Ok((metadata, pull)),
+        Ok(None) => Err(render_pull_not_found()),
+        Err(error) => {
+            warn!("Failed to load pull request #{number} for {owner}/{repo}: {error}");
+            Err(render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить pull request",
+            ))
+        }
+    }
+}
+
+fn find_pull_comment<'a>(
+    pull: &'a PullRequest,
+    raw_id: &str,
+) -> Option<(mongodb::bson::oid::ObjectId, &'a PullComment)> {
+    let comment_id = parse_comment_id(raw_id)?;
+    let id_hex = comment_id.to_hex();
+    pull.comments
+        .iter()
+        .find(|comment| comment.id == id_hex)
+        .map(|comment| (comment_id, comment))
+}
+
+fn pull_comment_edited_label(comment: &PullComment, now_ts: i64) -> Option<String> {
+    let (editor, edited_at) = if let Some(revision) = comment.revisions.last() {
+        (revision.edited_by.as_str(), revision.edited_at)
+    } else {
+        (comment.edited_by.as_deref()?, comment.edited_at?)
+    };
+    Some(format!(
+        "изменён {} · {}",
+        editor,
+        format_time_label(edited_at, now_ts)
+    ))
+}
+
+fn pull_comment_revision_views(
+    comment: &PullComment,
+    now_ts: i64,
+) -> Vec<IssueCommentRevisionView> {
+    let revisions: Vec<_> = comment
+        .revisions
+        .iter()
+        .map(|revision| {
+            (
+                revision.body.as_str(),
+                revision.edited_by.as_str(),
+                revision.edited_at,
+            )
+        })
+        .collect();
+    comment_revision_views_from(&comment.body, &revisions, now_ts)
+}
+
+const fn empty_diff_summary() -> DiffSummaryView {
+    DiffSummaryView {
+        files: Vec::new(),
+        total_files: 0,
+        additions: 0,
+        deletions: 0,
+        truncated: false,
+    }
+}
+
+async fn pulls_list(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    Query(query): Query<PullsQuery>,
+    State(config): State<Config>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let metadata = match ensure_read_access(&config, &owner, &repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let chrome = load_page_chrome(&owner, &repo_path, username.as_deref(), &metadata).await;
+    let filter = PullFilter::parse(query.state.as_deref());
+    let page = parse_page(query.page.as_deref());
+    let manager = PullRequestManager::new(crate::db::get());
+    let counts = match manager.counts(&owner, &repo).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            warn!("Failed to count pull requests for {owner}/{repo}: {error}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить pull requests",
+            );
+        }
+    };
+    let total = match filter {
+        PullFilter::Open => counts.open,
+        PullFilter::Merged => counts.merged,
+        PullFilter::Closed => counts.closed,
+        PullFilter::All => counts.total(),
+    };
+    let page_u64 = u64::try_from(page).unwrap_or(1);
+    let per_page = u64::try_from(ISSUES_PER_PAGE).unwrap_or(50);
+    let skip = page_u64.saturating_sub(1).saturating_mul(per_page);
+    let limit = i64::try_from(ISSUES_PER_PAGE).unwrap_or(50);
+    let pulls = match manager
+        .list(&owner, &repo, filter.state(), skip, limit)
+        .await
+    {
+        Ok(pulls) => pulls,
+        Err(error) => {
+            warn!("Failed to list pull requests for {owner}/{repo}: {error}");
+            return render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось загрузить pull requests",
+            );
+        }
+    };
+    let now_ts = now_unix();
+    let pull_entries = pulls
+        .into_iter()
+        .map(|pull| PullEntryView {
+            number: pull.number,
+            title: pull.title,
+            author: pull.author,
+            state_class: pull.state.as_str().to_string(),
+            state_label: pull.state.label().to_string(),
+            branches_label: format!("{} → {}", pull.source_branch, pull.target_branch),
+            comments_label: format_comment_count(pull.comment_count),
+            created_label: format_time_label(pull.created_at, now_ts),
+            updated_label: format_time_label(pull.updated_at, now_ts),
+            url: format!("/repo/{owner}/{repo}/pulls/{}", pull.number),
+        })
+        .collect();
+    let tabs = build_pull_tabs(&owner, &repo, filter, counts);
+    let has_next = page_u64.saturating_mul(per_page) < total;
+    let prev_url = (page > 1).then(|| pull_list_url(&owner, &repo, filter, page - 1));
+    let next_url = has_next.then(|| pull_list_url(&owner, &repo, filter, page + 1));
+
+    Html(
+        PullsTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: chrome.admin,
+            owner: owner.clone(),
+            repo: repo.clone(),
+            is_private: chrome.is_private,
+            is_owner: chrome.is_owner,
+            issues_enabled: metadata.issues_enabled,
+            tabs,
+            pulls: pull_entries,
+            can_create: username.is_some(),
+            new_pull_url: format!("/repo/{owner}/{repo}/pulls/new"),
+            pulls_url: format!("/repo/{owner}/{repo}/pulls"),
+            issues_url: format!("/repo/{owner}/{repo}/issues"),
+            files_url: tree_url_at(&owner, &repo, None, None, &[]),
+            history_url: history_branch_url(&owner, &repo, None),
+            prev_url,
+            next_url,
+            message: None,
+            error: None,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+struct PullFormPage<'a> {
+    config: &'a Config,
+    owner: &'a str,
+    repo: &'a str,
+    metadata: &'a RepositoryMetadata,
+    username: &'a str,
+    edit_number: Option<i64>,
+    title_value: String,
+    body_value: String,
+    source_value: String,
+    target_value: String,
+    branches: Vec<String>,
+    error: Option<String>,
+    status: StatusCode,
+}
+
+async fn render_pull_form_page(page: PullFormPage<'_>) -> Response {
+    let repo_path = page
+        .config
+        .general
+        .repos_base
+        .join(page.owner)
+        .join(page.repo);
+    let chrome = load_page_chrome(page.owner, &repo_path, Some(page.username), page.metadata).await;
+    let pulls_url = format!("/repo/{}/{}/pulls", page.owner, page.repo);
+    let is_edit = page.edit_number.is_some();
+    let (heading, action_url, cancel_url, submit_label) = match page.edit_number {
+        None => (
+            "Новый pull request".to_string(),
+            pulls_url.clone(),
+            pulls_url.clone(),
+            "Создать pull request".to_string(),
+        ),
+        Some(number) => (
+            "Редактировать pull request".to_string(),
+            format!("/repo/{}/{}/pulls/{number}/edit", page.owner, page.repo),
+            format!("/repo/{}/{}/pulls/{number}", page.owner, page.repo),
+            "Сохранить".to_string(),
+        ),
+    };
+    let branches = page
+        .branches
+        .into_iter()
+        .map(|name| PullBranchOptionView {
+            source_selected: name == page.source_value,
+            target_selected: name == page.target_value,
+            name,
+        })
+        .collect();
+    let template = PullFormTemplate {
+        user: page.username.to_string(),
+        avatar_initial: avatar_initial(Some(page.username)),
+        is_admin: chrome.admin,
+        owner: page.owner.to_string(),
+        repo: page.repo.to_string(),
+        is_private: chrome.is_private,
+        is_owner: chrome.is_owner,
+        heading,
+        action_url,
+        cancel_url,
+        submit_label,
+        is_edit,
+        title_value: page.title_value,
+        body_value: page.body_value,
+        source_value: page.source_value,
+        target_value: page.target_value,
+        branches,
+        error: page.error,
+        pulls_url,
+        files_url: tree_url_at(page.owner, page.repo, None, None, &[]),
+        history_url: history_branch_url(page.owner, page.repo, None),
+    };
+    (page.status, Html(template.render_or_500())).into_response()
+}
+
+async fn pull_new_form(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let metadata = match ensure_read_access(&config, &owner, &repo, username.as_deref()).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let Some(username) = username else {
+        return Redirect::to("/login").into_response();
+    };
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let branches = crate::git::default_branch::local_branches(&repo_path);
+    let default_target = crate::git::default_branch::name(&repo_path)
+        .filter(|name| branches.contains(name))
+        .or_else(|| branches.first().cloned())
+        .unwrap_or_default();
+    let default_source = branches
+        .iter()
+        .find(|name| **name != default_target)
+        .cloned()
+        .unwrap_or_default();
+    let error = (branches.len() < 2)
+        .then(|| "Для создания pull request нужно минимум две локальные ветки".to_string());
+    render_pull_form_page(PullFormPage {
+        config: &config,
+        owner: &owner,
+        repo: &repo,
+        metadata: &metadata,
+        username: &username,
+        edit_number: None,
+        title_value: String::new(),
+        body_value: String::new(),
+        source_value: default_source,
+        target_value: default_target,
+        branches,
+        error,
+        status: StatusCode::OK,
+    })
+    .await
+}
+
+async fn pull_create_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo)): AxumPath<(String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<PullForm>,
+) -> Response {
+    let metadata = match ensure_read_access(&config, &owner, &repo, Some(&username)).await {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let branches = crate::git::default_branch::local_branches(&repo_path);
+    let validated = validate_pull_fields(&form.title, &form.body).and_then(|(title, body)| {
+        validate_pull_branches(&form.source_branch, &form.target_branch)
+            .map(|(source, target)| (title, body, source, target))
+    });
+    let result = validated.and_then(|(title, body, source, target)| {
+        if !branches.contains(&source) {
+            return Err("Исходная ветка не найдена");
+        }
+        if !branches.contains(&target) {
+            return Err("Целевая ветка не найдена");
+        }
+        Ok((title, body, source, target))
+    });
+    match result {
+        Ok((title, body, source, target)) => {
+            let manager = PullRequestManager::new(crate::db::get());
+            match manager
+                .create(
+                    &owner,
+                    &repo,
+                    &username,
+                    &title,
+                    &body,
+                    &source,
+                    &target,
+                    now_unix(),
+                )
+                .await
+            {
+                Ok(number) => pull_redirect(&owner, &repo, number, Some("created"), None),
+                Err(error) => {
+                    warn!("Failed to create pull request in {owner}/{repo}: {error}");
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Не удалось создать pull request",
+                    )
+                }
+            }
+        }
+        Err(message) => {
+            render_pull_form_page(PullFormPage {
+                config: &config,
+                owner: &owner,
+                repo: &repo,
+                metadata: &metadata,
+                username: &username,
+                edit_number: None,
+                title_value: form.title,
+                body_value: form.body,
+                source_value: form.source_branch,
+                target_value: form.target_branch,
+                branches,
+                error: Some(message.to_string()),
+                status: StatusCode::BAD_REQUEST,
+            })
+            .await
+        }
+    }
+}
+
+struct PullCommentViewContext<'a> {
+    username: Option<&'a str>,
+    owner: &'a str,
+    metadata: &'a RepositoryMetadata,
+    chrome: &'a RepoPageChrome,
+    org_staff: bool,
+}
+
+fn pull_comment_views(
+    pull: &PullRequest,
+    context: &PullCommentViewContext<'_>,
+    now_ts: i64,
+    base_url: &str,
+) -> Vec<IssueCommentView> {
+    pull.comments
+        .iter()
+        .map(|comment| IssueCommentView {
+            id: comment.id.clone(),
+            author: comment.author.clone(),
+            author_initial: avatar_initial(Some(&comment.author)),
+            body: comment.body.clone(),
+            created_label: format_time_label(comment.created_at, now_ts),
+            edited_label: pull_comment_edited_label(comment, now_ts),
+            can_edit: can_edit_pull_comment_as(
+                context.username,
+                context.owner,
+                &context.metadata.collaborators,
+                &comment.author,
+                context.chrome.admin,
+                context.org_staff,
+            ),
+            edit_url: format!("{base_url}/comments/{}/edit", comment.id),
+            delete_url: format!("{base_url}/comments/{}/delete", comment.id),
+            revisions: pull_comment_revision_views(comment, now_ts),
+        })
+        .collect()
+}
+
+fn pull_changes_view(
+    repo_path: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    pull: &PullRequest,
+) -> (DiffSummaryView, Option<String>) {
+    match crate::web::gui::diff::branch_diff(repo_path, &pull.source_branch, &pull.target_branch) {
+        Ok(branch_diff) => (diff_summary_view(branch_diff.changes), None),
+        Err(error) => {
+            warn!(
+                "Failed to build diff for pull request #{} in {owner}/{repo}: {error:?}",
+                pull.number
+            );
+            (
+                empty_diff_summary(),
+                Some(
+                    "Не удалось построить diff: одна из веток pull request не найдена".to_string(),
+                ),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn pull_view(
+    user: Option<AuthUser>,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    Query(query): Query<PullQuery>,
+    State(config): State<Config>,
+) -> Response {
+    let username = user.map(|AuthUser(name)| name);
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, username.as_deref(), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let chrome = load_page_chrome(&owner, &repo_path, username.as_deref(), &metadata).await;
+    let org_staff = match username.as_deref() {
+        Some(user) => is_organization_member(&crate::db::get(), &owner, user).await,
+        None => false,
+    };
+    let can_modify = can_modify_pull_as(
+        username.as_deref(),
+        &owner,
+        &metadata.collaborators,
+        &pull.author,
+        chrome.admin,
+        org_staff,
+    );
+    let is_merged = pull.state == PullState::Merged;
+    let is_open = pull.state == PullState::Open;
+    let is_closed = pull.state == PullState::Closed;
+    let can_merge = is_open
+        && metadata.mirror.is_none()
+        && can_merge_pull(username.as_deref(), &owner, org_staff, chrome.admin);
+    let now_ts = now_unix();
+    let base_url = format!("/repo/{owner}/{repo}/pulls/{}", pull.number);
+    let comment_context = PullCommentViewContext {
+        username: username.as_deref(),
+        owner: &owner,
+        metadata: &metadata,
+        chrome: &chrome,
+        org_staff,
+    };
+    let comments = pull_comment_views(&pull, &comment_context, now_ts, &base_url);
+    let closed_note = pull.closed_at.map(|closed_at| {
+        let actor = pull.closed_by.as_deref().unwrap_or("—");
+        format!("закрыт: {actor} · {}", format_time_label(closed_at, now_ts))
+    });
+    let merged_note = pull.merged_at.map(|merged_at| {
+        let actor = pull.merged_by.as_deref().unwrap_or("—");
+        format!("слит: {actor} · {}", format_time_label(merged_at, now_ts))
+    });
+    let merged_commit_short = pull
+        .merge_commit
+        .as_deref()
+        .map(|commit| commit.chars().take(7).collect::<String>());
+    let merged_commit_url = pull
+        .merge_commit
+        .as_deref()
+        .map(|commit| format!("/repo/{owner}/{repo}/commit/{commit}"));
+
+    let (changes, diff_error) = pull_changes_view(&repo_path, &owner, &repo, &pull);
+    let error = query
+        .err
+        .filter(|message| !message.is_empty())
+        .or(diff_error);
+    let pulls_url = format!("/repo/{owner}/{repo}/pulls");
+    let issues_url = format!("/repo/{owner}/{repo}/issues");
+
+    Html(
+        PullTemplate {
+            user: username.clone(),
+            avatar_initial: avatar_initial(username.as_deref()),
+            is_admin: chrome.admin,
+            owner: owner.clone(),
+            repo: repo.clone(),
+            is_private: chrome.is_private,
+            is_owner: chrome.is_owner,
+            issues_enabled: metadata.issues_enabled,
+            number: pull.number,
+            title: pull.title,
+            body: pull.body,
+            author_initial: avatar_initial(Some(&pull.author)),
+            author: pull.author,
+            state_class: pull.state.as_str().to_string(),
+            state_label: pull.state.label().to_string(),
+            is_open,
+            is_closed,
+            is_merged,
+            source_branch: pull.source_branch,
+            target_branch: pull.target_branch,
+            created_label: format_time_label(pull.created_at, now_ts),
+            updated_label: format_time_label(pull.updated_at, now_ts),
+            closed_note,
+            merged_note,
+            merged_commit_short,
+            merged_commit_url,
+            comments,
+            can_modify,
+            can_merge,
+            can_edit: can_modify,
+            edit_url: format!("{base_url}/edit"),
+            state_action: format!("{base_url}/state"),
+            merge_action: format!("{base_url}/merge"),
+            comment_action: format!("{base_url}/comments"),
+            pulls_url,
+            issues_url,
+            files_url: tree_url_at(&owner, &repo, None, None, &[]),
+            history_url: history_branch_url(&owner, &repo, None),
+            changes,
+            message: pull_message(query.saved.as_deref()),
+            error,
+        }
+        .render_or_500(),
+    )
+    .into_response()
+}
+
+async fn pull_edit_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    if !can_modify_pull_for(&owner, &username, &metadata.collaborators, &pull.author).await {
+        return render_forbidden_pull_action();
+    }
+    render_pull_form_page(PullFormPage {
+        config: &config,
+        owner: &owner,
+        repo: &repo,
+        metadata: &metadata,
+        username: &username,
+        edit_number: Some(pull.number),
+        title_value: pull.title,
+        body_value: pull.body,
+        source_value: pull.source_branch,
+        target_value: pull.target_branch,
+        branches: Vec::new(),
+        error: None,
+        status: StatusCode::OK,
+    })
+    .await
+}
+
+async fn pull_edit_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<PullForm>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    if !can_modify_pull_for(&owner, &username, &metadata.collaborators, &pull.author).await {
+        return render_forbidden_pull_action();
+    }
+    match validate_pull_fields(&form.title, &form.body) {
+        Ok((title, body)) => {
+            let manager = PullRequestManager::new(crate::db::get());
+            match manager
+                .update_text(&owner, &repo, pull.number, &title, &body, now_unix())
+                .await
+            {
+                Ok(true) => pull_redirect(&owner, &repo, pull.number, Some("edited"), None),
+                Ok(false) => render_pull_not_found(),
+                Err(error) => {
+                    warn!(
+                        "Failed to update pull request #{} in {owner}/{repo}: {error}",
+                        pull.number
+                    );
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Не удалось обновить pull request",
+                    )
+                }
+            }
+        }
+        Err(message) => {
+            render_pull_form_page(PullFormPage {
+                config: &config,
+                owner: &owner,
+                repo: &repo,
+                metadata: &metadata,
+                username: &username,
+                edit_number: Some(pull.number),
+                title_value: form.title,
+                body_value: form.body,
+                source_value: pull.source_branch,
+                target_value: pull.target_branch,
+                branches: Vec::new(),
+                error: Some(message.to_string()),
+                status: StatusCode::BAD_REQUEST,
+            })
+            .await
+        }
+    }
+}
+
+async fn pull_comment_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueCommentForm>,
+) -> Response {
+    let (_, pull) = match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match validate_pull_comment_body(&form.body) {
+        Ok(body) => {
+            let manager = PullRequestManager::new(crate::db::get());
+            match manager
+                .add_comment(&owner, &repo, pull.number, &username, &body, now_unix())
+                .await
+            {
+                Ok(true) => pull_redirect(&owner, &repo, pull.number, Some("comment"), None),
+                Ok(false) => render_pull_not_found(),
+                Err(error) => {
+                    warn!(
+                        "Failed to add comment to pull request #{} in {owner}/{repo}: {error}",
+                        pull.number
+                    );
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Не удалось добавить комментарий",
+                    )
+                }
+            }
+        }
+        Err(message) => pull_redirect(&owner, &repo, pull.number, None, Some(message)),
+    }
+}
+
+struct PullCommentFormPage<'a> {
+    config: &'a Config,
+    owner: &'a str,
+    repo: &'a str,
+    metadata: &'a RepositoryMetadata,
+    username: &'a str,
+    number: i64,
+    comment_id: &'a str,
+    comment_author: &'a str,
+    body_value: String,
+    error: Option<String>,
+    status: StatusCode,
+}
+
+async fn render_pull_comment_form_page(page: PullCommentFormPage<'_>) -> Response {
+    let repo_path = page
+        .config
+        .general
+        .repos_base
+        .join(page.owner)
+        .join(page.repo);
+    let chrome = load_page_chrome(page.owner, &repo_path, Some(page.username), page.metadata).await;
+    let pulls_url = format!("/repo/{}/{}/pulls", page.owner, page.repo);
+    let pull_page = format!("/repo/{}/{}/pulls/{}", page.owner, page.repo, page.number);
+    let action_url = format!("{pull_page}/comments/{}/edit", page.comment_id);
+    let cancel_url = format!("{pull_page}#comment-{}", page.comment_id);
+    let template = PullCommentFormTemplate {
+        user: page.username.to_string(),
+        avatar_initial: avatar_initial(Some(page.username)),
+        is_admin: chrome.admin,
+        owner: page.owner.to_string(),
+        repo: page.repo.to_string(),
+        is_private: chrome.is_private,
+        is_owner: chrome.is_owner,
+        number: page.number,
+        comment_author: page.comment_author.to_string(),
+        heading: "Редактировать комментарий".to_string(),
+        action_url,
+        cancel_url,
+        body_value: page.body_value,
+        error: page.error,
+        pulls_url,
+        pull_url: pull_page,
+        files_url: tree_url_at(page.owner, page.repo, None, None, &[]),
+        history_url: history_branch_url(page.owner, page.repo, None),
+    };
+    (page.status, Html(template.render_or_500())).into_response()
+}
+
+async fn pull_comment_edit_form(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number, comment_id)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let Some((_, comment)) = find_pull_comment(&pull, &comment_id) else {
+        return render_comment_not_found();
+    };
+    if !can_edit_pull_comment_for(&owner, &username, &metadata.collaborators, &comment.author).await
+    {
+        return render_forbidden_comment_action();
+    }
+    let comment_id = comment.id.clone();
+    let comment_author = comment.author.clone();
+    let body_value = comment.body.clone();
+    render_pull_comment_form_page(PullCommentFormPage {
+        config: &config,
+        owner: &owner,
+        repo: &repo,
+        metadata: &metadata,
+        username: &username,
+        number: pull.number,
+        comment_id: &comment_id,
+        comment_author: &comment_author,
+        body_value,
+        error: None,
+        status: StatusCode::OK,
+    })
+    .await
+}
+
+async fn pull_comment_edit_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number, comment_id)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueCommentForm>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let Some((parsed_id, comment)) = find_pull_comment(&pull, &comment_id) else {
+        return render_comment_not_found();
+    };
+    if !can_edit_pull_comment_for(&owner, &username, &metadata.collaborators, &comment.author).await
+    {
+        return render_forbidden_comment_action();
+    }
+    let pull_number = pull.number;
+    let comment_id = comment.id.clone();
+    let comment_author = comment.author.clone();
+    let old_body = comment.body.clone();
+    let new_body = match validate_pull_comment_body(&form.body) {
+        Ok(body) => body,
+        Err(message) => {
+            return render_pull_comment_form_page(PullCommentFormPage {
+                config: &config,
+                owner: &owner,
+                repo: &repo,
+                metadata: &metadata,
+                username: &username,
+                number: pull_number,
+                comment_id: &comment_id,
+                comment_author: &comment_author,
+                body_value: form.body,
+                error: Some(message.to_string()),
+                status: StatusCode::BAD_REQUEST,
+            })
+            .await;
+        }
+    };
+    if new_body == old_body {
+        return pull_comment_redirect(
+            &owner,
+            &repo,
+            pull_number,
+            &comment_id,
+            Some("comment_unchanged"),
+            None,
+        );
+    }
+    let manager = PullRequestManager::new(crate::db::get());
+    match manager
+        .edit_comment(
+            &owner,
+            &repo,
+            pull_number,
+            parsed_id,
+            &old_body,
+            &new_body,
+            &username,
+            now_unix(),
+        )
+        .await
+    {
+        Ok(true) => pull_comment_redirect(
+            &owner,
+            &repo,
+            pull_number,
+            &comment_id,
+            Some("comment_edited"),
+            None,
+        ),
+        Ok(false) => render_comment_not_found(),
+        Err(error) => {
+            warn!(
+                "Failed to edit comment {comment_id} on pull request #{pull_number} in {owner}/{repo}: {error}"
+            );
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось обновить комментарий",
+            )
+        }
+    }
+}
+
+async fn pull_comment_delete_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number, comment_id)): AxumPath<(String, String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    let Some((parsed_id, comment)) = find_pull_comment(&pull, &comment_id) else {
+        return render_comment_not_found();
+    };
+    if !can_edit_pull_comment_for(&owner, &username, &metadata.collaborators, &comment.author).await
+    {
+        return render_forbidden_comment_delete();
+    }
+    let pull_number = pull.number;
+    let comment_id = comment.id.clone();
+    let manager = PullRequestManager::new(crate::db::get());
+    match manager
+        .delete_comment(&owner, &repo, pull_number, parsed_id, now_unix())
+        .await
+    {
+        Ok(true) => pull_redirect(&owner, &repo, pull_number, Some("comment_deleted"), None),
+        Ok(false) => render_comment_not_found(),
+        Err(error) => {
+            warn!(
+                "Failed to delete comment {comment_id} on pull request #{pull_number} in {owner}/{repo}: {error}"
+            );
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось удалить комментарий",
+            )
+        }
+    }
+}
+
+async fn pull_state_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+    Form(form): Form<IssueStateForm>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    if !can_modify_pull_for(&owner, &username, &metadata.collaborators, &pull.author).await {
+        return render_forbidden_pull_action();
+    }
+    if pull.state == PullState::Merged {
+        return render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Pull request уже слит",
+            "Merged pull request cannot be reopened or closed",
+        );
+    }
+    let target_state = match form.state.trim() {
+        "open" => PullState::Open,
+        "closed" => PullState::Closed,
+        _ => {
+            return render_error_page(
+                StatusCode::BAD_REQUEST,
+                "Неверное значение",
+                "Статус должен быть open или closed",
+            );
+        }
+    };
+    let manager = PullRequestManager::new(crate::db::get());
+    match manager
+        .set_state(
+            &owner,
+            &repo,
+            pull.number,
+            target_state,
+            &username,
+            now_unix(),
+        )
+        .await
+    {
+        Ok(true) => pull_redirect(&owner, &repo, pull.number, Some("state"), None),
+        Ok(false) => render_pull_not_found(),
+        Err(error) => {
+            warn!(
+                "Failed to update state of pull request #{} in {owner}/{repo}: {error}",
+                pull.number
+            );
+            render_error_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Ошибка сервера",
+                "Не удалось обновить статус pull request",
+            )
+        }
+    }
+}
+
+async fn pull_merge_submit(
+    AuthUser(username): AuthUser,
+    AxumPath((owner, repo, number)): AxumPath<(String, String, String)>,
+    State(config): State<Config>,
+) -> Response {
+    let (metadata, pull) =
+        match load_pull_for_read(&config, &owner, &repo, Some(&username), &number).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+    if !can_merge_pull_for(&owner, &username).await {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Доступ запрещён",
+            "You cannot merge this pull request",
+        );
+    }
+    if pull.state != PullState::Open {
+        return render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Pull request не открыт",
+            "Only open pull requests can be merged",
+        );
+    }
+    if metadata.mirror.is_some() {
+        return render_error_page(
+            StatusCode::FORBIDDEN,
+            "Зеркало только для чтения",
+            "Mirror repositories cannot merge pull requests",
+        );
+    }
+
+    let repo_path = config.general.repos_base.join(&owner).join(&repo);
+    let now = now_unix();
+    let mut commit_message = format!("Merge pull request #{}: {}\n", pull.number, pull.title);
+    let body = pull.body.trim();
+    if !body.is_empty() {
+        let _ = write!(commit_message, "\n{body}\n");
+    }
+    let _guard = mirror::MIRROR_LOCK.lock().await;
+    match crate::git::pull_merge::merge_branches(
+        &repo_path,
+        &pull.source_branch,
+        &pull.target_branch,
+        &username,
+        &commit_message,
+        now,
+    ) {
+        Ok(merge_commit) => {
+            let manager = PullRequestManager::new(crate::db::get());
+            match manager
+                .mark_merged(&owner, &repo, pull.number, &username, &merge_commit, now)
+                .await
+            {
+                Ok(true) => pull_redirect(&owner, &repo, pull.number, Some("merged"), None),
+                Ok(false) => render_pull_not_found(),
+                Err(error) => {
+                    warn!(
+                        "Merged pull request #{} in {owner}/{repo} but failed to update status: {error}",
+                        pull.number
+                    );
+                    render_error_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Ошибка сервера",
+                        "Ветка слита, но не удалось сохранить статус pull request",
+                    )
+                }
+            }
+        }
+        Err(error) => {
+            let message = match error {
+                crate::git::pull_merge::MergeError::Conflict => {
+                    "Конфликт слияния: изменения не применены".to_string()
+                }
+                other => format!("Не удалось слить pull request: {other}"),
+            };
+            pull_redirect(&owner, &repo, pull.number, None, Some(&message))
+        }
+    }
+}
+
 // -------------------- Страница настроек репозитория --------------------
 
 // TODO: добавить переименование репозитория и управление коллабораторами
@@ -4943,6 +6247,7 @@ fn rollback_repository_move(moved_path: &std::path::Path, old_path: &std::path::
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn transfer_repo_form(
     AuthUser(username): AuthUser,
     AxumPath((owner, repo)): AxumPath<(String, String)>,
@@ -5032,6 +6337,44 @@ async fn transfer_repo_form(
         );
     }
 
+    let pulls_mgr = PullRequestManager::new(crate::db::get());
+    if let Err(e) = pulls_mgr
+        .transfer_repository(&owner, &repo, &new_owner)
+        .await
+    {
+        warn!(
+            "Failed to transfer pull requests for {owner}/{repo} to {new_owner}: {e}; rolling back issues, metadata and directory move"
+        );
+        if let Err(rollback_error) = pulls_mgr
+            .transfer_repository(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!(
+                "Failed to roll back pull requests transfer for {owner}/{repo}: {rollback_error}"
+            );
+        }
+        if let Err(rollback_error) = issues_mgr
+            .transfer_repository(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back issues transfer for {owner}/{repo}: {rollback_error}");
+        }
+        if let Err(rollback_error) = metadata_mgr
+            .transfer_repository(&new_owner, &repo, &owner)
+            .await
+        {
+            warn!("Failed to roll back metadata transfer for {owner}/{repo}: {rollback_error}");
+        }
+        let old_path = config.general.repos_base.join(&owner).join(&repo);
+        rollback_repository_move(&moved_path, &old_path);
+        return settings_redirect(
+            &owner,
+            &repo,
+            None,
+            Some("Не удалось перенести pull requests репозитория"),
+        );
+    }
+
     let message = format!("Репозиторий {owner}/{repo} перенесён пользователю {new_owner}");
     info!("{message}");
     dashboard_redirect_with_message(&message)
@@ -5079,6 +6422,10 @@ async fn delete_repo_form(
     let issues_mgr = IssueManager::new(crate::db::get());
     if let Err(e) = issues_mgr.delete_for_repo(&owner, &repo).await {
         warn!("Failed to delete issues for {owner}/{repo}: {e}");
+    }
+    let pulls_mgr = PullRequestManager::new(crate::db::get());
+    if let Err(e) = pulls_mgr.delete_for_repo(&owner, &repo).await {
+        warn!("Failed to delete pull requests for {owner}/{repo}: {e}");
     }
 
     Redirect::to("/").into_response()
@@ -6251,6 +7598,10 @@ async fn admin_delete_repo(
     let issues_mgr = IssueManager::new(crate::db::get());
     if let Err(e) = issues_mgr.delete_for_repo(&owner, &repo).await {
         warn!("Failed to delete issues for {owner}/{repo}: {e}");
+    }
+    let pulls_mgr = PullRequestManager::new(crate::db::get());
+    if let Err(e) = pulls_mgr.delete_for_repo(&owner, &repo).await {
+        warn!("Failed to delete pull requests for {owner}/{repo}: {e}");
     }
     admin_redirect(Some(&format!("Репозиторий {owner}/{repo} удалён")), None)
 }

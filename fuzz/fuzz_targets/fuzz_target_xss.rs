@@ -11,8 +11,10 @@ use uu_git_server::web::gui::templates::{
     IssueCommentRevisionView, IssueCommentView, IssueEntryView, IssueFormTemplate, IssueTabView,
     IssueTemplate, IssuesTemplate, LanguageView, LoginTemplate, MirrorView, OrganizationCardView,
     OrganizationMemberView, OrganizationSettingsMemberView, OrganizationSettingsTemplate,
-    OrganizationTemplate, OrganizationsTemplate, RegisterTemplate, RenderOr500, RepoActionView,
-    RepoEntry, RepoViewTemplate, SettingsTemplate, UpstreamBranchView, UserSettingsTemplate,
+    OrganizationTemplate, OrganizationsTemplate, PullBranchOptionView, PullCommentFormTemplate,
+    PullEntryView, PullFormTemplate, PullTabView, PullTemplate, PullsTemplate, RegisterTemplate,
+    RenderOr500, RepoActionView, RepoEntry, RepoViewTemplate, SettingsTemplate,
+    UpstreamBranchView, UserSettingsTemplate,
 };
 
 const PREFIX: &str = "XSS_START_";
@@ -728,6 +730,177 @@ fn fuzz_comment_form(input: &str) {
     assert_escaped(&comment_form, &raw, &escaped, "issue comment form page");
 }
 
+fn fuzz_pulls(input: &str) {
+    let Payload { raw, escaped } = Payload::new(input);
+    let pulls = PullsTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        issues_enabled: true,
+        tabs: vec![PullTabView {
+            label: raw.clone(),
+            url: raw.clone(),
+            count: 1,
+            active: true,
+        }],
+        pulls: vec![PullEntryView {
+            number: 1,
+            title: raw.clone(),
+            author: raw.clone(),
+            state_class: raw.clone(),
+            state_label: raw.clone(),
+            branches_label: raw.clone(),
+            comments_label: raw.clone(),
+            created_label: raw.clone(),
+            updated_label: raw.clone(),
+            url: raw.clone(),
+        }],
+        can_create: true,
+        new_pull_url: raw.clone(),
+        pulls_url: raw.clone(),
+        issues_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+        prev_url: Some(raw.clone()),
+        next_url: Some(raw.clone()),
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&pulls, &raw, &escaped, "pulls list page");
+}
+
+fn fuzz_pull(input: &str) {
+    let Payload { raw, escaped } = Payload::new(input);
+    let pull = PullTemplate {
+        user: Some(raw.clone()),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        issues_enabled: true,
+        number: 1,
+        title: raw.clone(),
+        body: raw.clone(),
+        author: raw.clone(),
+        author_initial: raw.clone(),
+        state_class: raw.clone(),
+        state_label: raw.clone(),
+        is_open: true,
+        is_closed: false,
+        is_merged: false,
+        source_branch: raw.clone(),
+        target_branch: raw.clone(),
+        created_label: raw.clone(),
+        updated_label: raw.clone(),
+        closed_note: Some(raw.clone()),
+        merged_note: Some(raw.clone()),
+        merged_commit_short: Some(raw.clone()),
+        merged_commit_url: Some(raw.clone()),
+        comments: vec![IssueCommentView {
+            id: raw.clone(),
+            author: raw.clone(),
+            author_initial: raw.clone(),
+            body: raw.clone(),
+            created_label: raw.clone(),
+            edited_label: Some(raw.clone()),
+            can_edit: true,
+            edit_url: raw.clone(),
+            delete_url: raw.clone(),
+            revisions: vec![IssueCommentRevisionView {
+                number: 1,
+                edited_by: raw.clone(),
+                edited_label: raw.clone(),
+                additions: 1,
+                deletions: 1,
+                truncated: false,
+                hunks: sample_diff_summary(&raw).files[0].hunks.clone(),
+            }],
+        }],
+        can_modify: true,
+        can_merge: true,
+        can_edit: true,
+        edit_url: raw.clone(),
+        state_action: raw.clone(),
+        merge_action: raw.clone(),
+        comment_action: raw.clone(),
+        pulls_url: raw.clone(),
+        issues_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+        changes: sample_diff_summary(&raw),
+        message: Some(raw.clone()),
+        error: Some(raw.clone()),
+    }
+    .render_or_500();
+    assert_escaped(&pull, &raw, &escaped, "pull page");
+}
+
+fn fuzz_pull_form(input: &str) {
+    let Payload { raw, escaped } = Payload::new(input);
+    let form = PullFormTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        heading: raw.clone(),
+        action_url: raw.clone(),
+        cancel_url: raw.clone(),
+        submit_label: raw.clone(),
+        is_edit: false,
+        title_value: raw.clone(),
+        body_value: raw.clone(),
+        source_value: raw.clone(),
+        target_value: raw.clone(),
+        branches: vec![PullBranchOptionView {
+            name: raw.clone(),
+            source_selected: true,
+            target_selected: false,
+        }],
+        error: Some(raw.clone()),
+        pulls_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&form, &raw, &escaped, "pull form page");
+}
+
+fn fuzz_pull_comment_form(input: &str) {
+    let Payload { raw, escaped } = Payload::new(input);
+    let form = PullCommentFormTemplate {
+        user: raw.clone(),
+        avatar_initial: raw.clone(),
+        is_admin: true,
+        owner: raw.clone(),
+        repo: raw.clone(),
+        is_private: true,
+        is_owner: true,
+        number: 1,
+        comment_author: raw.clone(),
+        heading: raw.clone(),
+        action_url: raw.clone(),
+        cancel_url: raw.clone(),
+        body_value: raw.clone(),
+        error: Some(raw.clone()),
+        pulls_url: raw.clone(),
+        pull_url: raw.clone(),
+        files_url: raw.clone(),
+        history_url: raw.clone(),
+    }
+    .render_or_500();
+    assert_escaped(&form, &raw, &escaped, "pull comment form page");
+}
+
 fn fuzz_admin(input: &str) {
     let Payload { raw, escaped } = Payload::new(input);
     // Админка: логины, SSH/GPG-ключи, пути репозиториев, URL и ошибки зеркал.
@@ -790,7 +963,7 @@ fn fuzz_user_settings(input: &str) {
 
 /// Первый байт входа — номер сценария (по модулю `CASE_COUNT`), остальные
 /// байты — UTF-8-строка-нагрузка для одного выбранного шаблона.
-const CASE_COUNT: u8 = 20;
+const CASE_COUNT: u8 = 24;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, payload)) = data.split_first() else {
@@ -824,6 +997,10 @@ fuzz_target!(|data: &[u8]| {
         17 => fuzz_comment_form(input),
         18 => fuzz_admin(input),
         19 => fuzz_user_settings(input),
+        20 => fuzz_pulls(input),
+        21 => fuzz_pull(input),
+        22 => fuzz_pull_form(input),
+        23 => fuzz_pull_comment_form(input),
         _ => {}
     }
 });

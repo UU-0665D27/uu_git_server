@@ -544,6 +544,163 @@ pub struct IssueCommentFormTemplate {
     pub history_url: String,
 }
 
+/// Вкладка фильтра списка pull request.
+#[derive(Clone)]
+pub struct PullTabView {
+    pub label: String,
+    pub url: String,
+    pub count: u64,
+    pub active: bool,
+}
+
+/// Pull request в списке репозитория.
+#[derive(Clone)]
+pub struct PullEntryView {
+    pub number: i64,
+    pub title: String,
+    pub author: String,
+    pub state_class: String,
+    pub state_label: String,
+    pub branches_label: String,
+    pub comments_label: String,
+    pub created_label: String,
+    pub updated_label: String,
+    pub url: String,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/pulls.html")]
+pub struct PullsTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub issues_enabled: bool,
+    pub tabs: Vec<PullTabView>,
+    pub pulls: Vec<PullEntryView>,
+    pub can_create: bool,
+    pub new_pull_url: String,
+    pub pulls_url: String,
+    pub issues_url: String,
+    pub files_url: String,
+    pub history_url: String,
+    pub prev_url: Option<String>,
+    pub next_url: Option<String>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/pull.html")]
+pub struct PullTemplate {
+    pub user: Option<String>,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub issues_enabled: bool,
+    pub number: i64,
+    pub title: String,
+    pub body: String,
+    pub author: String,
+    pub author_initial: String,
+    pub state_class: String,
+    pub state_label: String,
+    pub is_open: bool,
+    pub is_closed: bool,
+    pub is_merged: bool,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub created_label: String,
+    pub updated_label: String,
+    pub closed_note: Option<String>,
+    pub merged_note: Option<String>,
+    pub merged_commit_short: Option<String>,
+    pub merged_commit_url: Option<String>,
+    pub comments: Vec<IssueCommentView>,
+    pub can_modify: bool,
+    pub can_merge: bool,
+    pub can_edit: bool,
+    pub edit_url: String,
+    pub state_action: String,
+    pub merge_action: String,
+    pub comment_action: String,
+    pub pulls_url: String,
+    pub issues_url: String,
+    pub files_url: String,
+    pub history_url: String,
+    pub changes: DiffSummaryView,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Вариант ветки в форме создания pull request.
+#[derive(Clone)]
+pub struct PullBranchOptionView {
+    pub name: String,
+    pub source_selected: bool,
+    pub target_selected: bool,
+}
+
+/// Форма создания или редактирования pull request.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Template)]
+#[template(path = "gui/pull_form.html")]
+pub struct PullFormTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub heading: String,
+    pub action_url: String,
+    pub cancel_url: String,
+    pub submit_label: String,
+    pub is_edit: bool,
+    pub title_value: String,
+    pub body_value: String,
+    pub source_value: String,
+    pub target_value: String,
+    pub branches: Vec<PullBranchOptionView>,
+    pub error: Option<String>,
+    pub pulls_url: String,
+    pub files_url: String,
+    pub history_url: String,
+}
+
+/// Форма редактирования комментария к pull request.
+#[derive(Template)]
+#[template(path = "gui/pull_comment_form.html")]
+pub struct PullCommentFormTemplate {
+    pub user: String,
+    pub avatar_initial: String,
+    pub is_admin: bool,
+    pub owner: String,
+    pub repo: String,
+    pub is_private: bool,
+    pub is_owner: bool,
+    pub number: i64,
+    pub comment_author: String,
+    pub heading: String,
+    pub action_url: String,
+    pub cancel_url: String,
+    pub body_value: String,
+    pub error: Option<String>,
+    pub pulls_url: String,
+    pub pull_url: String,
+    pub files_url: String,
+    pub history_url: String,
+}
+
 /// Ветка, увиденная на upstream-сервере.
 #[derive(Clone)]
 pub struct UpstreamBranchView {
@@ -1528,6 +1685,223 @@ mod tests {
         assert!(issue.contains(escaped));
         assert!(!issue.contains(payload));
         assert!(issue.contains("Войдите"));
+    }
+
+    #[test]
+    fn pull_list_template_escapes_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+        let pulls = PullsTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            issues_enabled: true,
+            tabs: vec![PullTabView {
+                label: payload.to_string(),
+                url: payload.to_string(),
+                count: 3,
+                active: true,
+            }],
+            pulls: vec![PullEntryView {
+                number: 5,
+                title: payload.to_string(),
+                author: payload.to_string(),
+                state_class: payload.to_string(),
+                state_label: payload.to_string(),
+                branches_label: payload.to_string(),
+                comments_label: payload.to_string(),
+                created_label: payload.to_string(),
+                updated_label: payload.to_string(),
+                url: payload.to_string(),
+            }],
+            can_create: true,
+            new_pull_url: payload.to_string(),
+            pulls_url: payload.to_string(),
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+            prev_url: Some(payload.to_string()),
+            next_url: Some(payload.to_string()),
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(pulls.contains(escaped));
+        assert!(!pulls.contains(payload));
+        assert!(pulls.contains("Новый pull request"));
+        assert!(pulls.contains("Pull requests"));
+    }
+
+    #[test]
+    fn pull_template_escapes_data() {
+        let payload = r#"<script>alert("xss")</script>"#;
+        let escaped = "&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;";
+        let pull = PullTemplate {
+            user: Some(payload.to_string()),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            issues_enabled: true,
+            number: 8,
+            title: payload.to_string(),
+            body: payload.to_string(),
+            author: payload.to_string(),
+            author_initial: payload.to_string(),
+            state_class: "open".to_string(),
+            state_label: payload.to_string(),
+            is_open: true,
+            is_closed: false,
+            is_merged: false,
+            source_branch: payload.to_string(),
+            target_branch: payload.to_string(),
+            created_label: payload.to_string(),
+            updated_label: payload.to_string(),
+            closed_note: Some(payload.to_string()),
+            merged_note: Some(payload.to_string()),
+            merged_commit_short: Some(payload.to_string()),
+            merged_commit_url: Some(payload.to_string()),
+            comments: vec![IssueCommentView {
+                id: payload.to_string(),
+                author: payload.to_string(),
+                author_initial: payload.to_string(),
+                body: payload.to_string(),
+                created_label: payload.to_string(),
+                edited_label: Some(payload.to_string()),
+                can_edit: true,
+                edit_url: payload.to_string(),
+                delete_url: payload.to_string(),
+                revisions: vec![IssueCommentRevisionView {
+                    number: 1,
+                    edited_by: payload.to_string(),
+                    edited_label: payload.to_string(),
+                    additions: 1,
+                    deletions: 1,
+                    truncated: true,
+                    hunks: sample_diff_summary(payload).files[0].hunks.clone(),
+                }],
+            }],
+            can_modify: true,
+            can_merge: true,
+            can_edit: true,
+            edit_url: payload.to_string(),
+            state_action: payload.to_string(),
+            merge_action: payload.to_string(),
+            comment_action: payload.to_string(),
+            pulls_url: payload.to_string(),
+            issues_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+            changes: sample_diff_summary(payload),
+            message: Some(payload.to_string()),
+            error: Some(payload.to_string()),
+        }
+        .render_or_500();
+        assert!(pull.contains(escaped));
+        assert!(!pull.contains(payload));
+        assert!(pull.contains("#8"));
+        assert!(pull.contains("Слить"));
+        assert!(pull.contains("Добавить комментарий"));
+        assert!(pull.contains("comment-diff-tab"));
+        assert!(pull.contains("diff-line-add"));
+    }
+
+    #[test]
+    fn pull_form_templates_escape_data() {
+        let payload = r#"" autofocus onfocus="alert(1)"#;
+        let escaped = "&#34; autofocus onfocus=&#34;alert(1)";
+        let form = PullFormTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            heading: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            submit_label: payload.to_string(),
+            is_edit: false,
+            title_value: payload.to_string(),
+            body_value: payload.to_string(),
+            source_value: payload.to_string(),
+            target_value: payload.to_string(),
+            branches: vec![PullBranchOptionView {
+                name: payload.to_string(),
+                source_selected: true,
+                target_selected: false,
+            }],
+            error: Some(payload.to_string()),
+            pulls_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(form.contains(escaped));
+        assert!(!form.contains(payload));
+        assert!(form.contains(r#"name="title""#));
+        assert!(form.contains(r#"name="source_branch""#));
+        assert!(form.contains(r#"name="target_branch""#));
+
+        let edit_form = PullFormTemplate {
+            user: "alice".to_string(),
+            avatar_initial: "A".to_string(),
+            is_admin: false,
+            owner: "alice".to_string(),
+            repo: "repo".to_string(),
+            is_private: false,
+            is_owner: true,
+            heading: "Редактировать pull request".to_string(),
+            action_url: "/repo/alice/repo/pulls/1/edit".to_string(),
+            cancel_url: "/repo/alice/repo/pulls/1".to_string(),
+            submit_label: "Сохранить".to_string(),
+            is_edit: true,
+            title_value: payload.to_string(),
+            body_value: payload.to_string(),
+            source_value: payload.to_string(),
+            target_value: payload.to_string(),
+            branches: Vec::new(),
+            error: None,
+            pulls_url: "/repo/alice/repo/pulls".to_string(),
+            files_url: "/repo/alice/repo".to_string(),
+            history_url: "/repo/alice/repo/commits".to_string(),
+        }
+        .render_or_500();
+        assert!(edit_form.contains(escaped));
+        assert!(!edit_form.contains(payload));
+        assert!(!edit_form.contains(r#"name="source_branch""#));
+
+        let comment_form = PullCommentFormTemplate {
+            user: payload.to_string(),
+            avatar_initial: payload.to_string(),
+            is_admin: true,
+            owner: payload.to_string(),
+            repo: payload.to_string(),
+            is_private: true,
+            is_owner: true,
+            number: 2,
+            comment_author: payload.to_string(),
+            heading: payload.to_string(),
+            action_url: payload.to_string(),
+            cancel_url: payload.to_string(),
+            body_value: payload.to_string(),
+            error: Some(payload.to_string()),
+            pulls_url: payload.to_string(),
+            pull_url: payload.to_string(),
+            files_url: payload.to_string(),
+            history_url: payload.to_string(),
+        }
+        .render_or_500();
+        assert!(comment_form.contains(escaped));
+        assert!(!comment_form.contains(payload));
+        assert!(comment_form.contains(r#"name="body""#));
     }
 
     #[test]

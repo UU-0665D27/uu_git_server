@@ -1,0 +1,97 @@
+{% extends "gui/base.html" %}
+
+{% block content %}
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark">G</span> uu-git-server</a>
+    <div class="top-actions">
+      <a class="top-user" href="/settings" title="Настройки пользователя">
+        <span class="mini-avatar">{{ avatar_initial }}</span>
+        {{ user }}
+      </a>
+      {% if is_admin %}
+        <a class="btn btn-sm" href="/admin">Админка</a>
+      {% endif %}
+      <form method="post" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sm">Выйти</button>
+      </form>
+    </div>
+  </div>
+</header>
+
+<div class="repo-page">
+  <div class="repo-breadcrumb">
+    <a href="/">{{ owner }}</a>
+    <span>/</span>
+    <a href="/repo/{{ owner }}/{{ repo }}">{{ repo }}</a>
+    <span>/</span>
+    <a href="{{ pulls_url }}">Pull requests</a>
+    <span>/</span>
+    <span>{{ heading }}</span>
+  </div>
+
+  <div class="repo-head">
+    <div class="repo-head-title">
+      <h1>{{ owner }}/{{ repo }}</h1>
+      <span class="badge">{% if is_private %}Скрытый{% else %}Публичный{% endif %}</span>
+      {% if is_owner %}
+        <span class="badge badge-muted">владелец</span>
+      {% endif %}
+    </div>
+    <div class="repo-head-actions">
+      {% if is_owner || is_admin %}
+        <a class="btn" href="/repo/{{ owner }}/{{ repo }}/settings">Настройки</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="repo-subbar">
+    <div class="subbar-actions">
+      <a class="btn btn-sm" href="{{ files_url }}">Файлы</a>
+      <a class="btn btn-sm" href="{{ history_url }}">История</a>
+      <a class="btn btn-sm" href="{{ pulls_url }}">Pull requests</a>
+    </div>
+  </div>
+
+  <div class="issue-form-card">
+    <h1>{{ heading }}</h1>
+    {% if let Some(err) = error %}
+      <div class="flash flash-error">{{ err }}</div>
+    {% endif %}
+    <form class="issue-form" method="post" action="{{ action_url }}" autocomplete="off">
+      <div class="settings-field">
+        <label for="pull-title">Заголовок</label>
+        <input id="pull-title" name="title" type="text" required maxlength="200" value="{{ title_value }}">
+      </div>
+      <div class="settings-field">
+        <label for="pull-body">Описание</label>
+        <textarea id="pull-body" name="body" rows="12" placeholder="Опишите изменения...">{{ body_value }}</textarea>
+      </div>
+      {% if !is_edit %}
+        <div class="settings-field">
+          <label for="pull-source">Исходная ветка</label>
+          <select id="pull-source" name="source_branch" required>
+            {% for b in branches %}
+              <option value="{{ b.name }}"{% if b.source_selected %} selected{% endif %}>{{ b.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="settings-field">
+          <label for="pull-target">Целевая ветка</label>
+          <select id="pull-target" name="target_branch" required>
+            {% for b in branches %}
+              <option value="{{ b.name }}"{% if b.target_selected %} selected{% endif %}>{{ b.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      {% else %}
+        <p class="settings-hint">Ветки: <code>{{ source_value }}</code> → <code>{{ target_value }}</code></p>
+      {% endif %}
+      <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">{{ submit_label }}</button>
+        <a class="btn" href="{{ cancel_url }}">Отмена</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

@@ -626,6 +626,65 @@ pub fn compare_diff(path: &Path, from_rev: &str, to_rev: &str) -> Result<Compare
     })
 }
 
+/// Diff pull request: изменения исходной ветки относительно merge-base
+/// с целевой веткой.
+#[derive(Debug)]
+pub struct BranchDiff {
+    pub source: CommitSummary,
+    pub target: CommitSummary,
+    pub merge_base: Option<CommitSummary>,
+    pub changes: DiffChanges,
+}
+
+fn resolve_branch_commit<'repo>(
+    repo: &'repo gix::Repository,
+    branch: &str,
+) -> Result<gix::Commit<'repo>, TreeError> {
+    let full_name = format!("refs/heads/{branch}");
+    let reference = repo
+        .find_reference(full_name.as_str())
+        .map_err(|_| TreeError::BranchNotFound)?;
+    let id = reference
+        .try_id()
+        .ok_or(TreeError::BranchNotFound)?
+        .detach();
+    repo.find_commit(id).map_err(|_| TreeError::BranchNotFound)
+}
+
+/// Сравнивает исходную ветку PR с её merge-base относительно целевой ветки.
+pub fn branch_diff(
+    path: &Path,
+    source_branch: &str,
+    target_branch: &str,
+) -> Result<BranchDiff, TreeError> {
+    let repo = gix::open(path).map_err(git_error)?;
+    let source_commit = resolve_branch_commit(&repo, source_branch)?;
+    let target_commit = resolve_branch_commit(&repo, target_branch)?;
+    let source = commit_summary(&source_commit)?;
+    let target = commit_summary(&target_commit)?;
+
+    let merge_base_id = repo
+        .merge_base(source_commit.id, target_commit.id)
+        .map_err(git_error)?
+        .map(gix::Id::detach);
+    let (base_commit, old_tree) = if let Some(base_id) = merge_base_id {
+        let commit = repo.find_commit(base_id).map_err(git_error)?;
+        let tree = commit.tree().map_err(git_error)?;
+        (Some(commit), tree)
+    } else {
+        (None, repo.empty_tree())
+    };
+    let merge_base = base_commit.as_ref().map(commit_summary).transpose()?;
+    let new_tree = source_commit.tree().map_err(git_error)?;
+    let changes = diff_trees(&repo, &old_tree, &new_tree)?;
+    Ok(BranchDiff {
+        source,
+        target,
+        merge_base,
+        changes,
+    })
+}
+
 /// Упорядочивает пару коммитов для сравнения: предок идёт первым,
 /// иначе более старый по времени.
 pub fn order_commits(path: &Path, a: &str, b: &str) -> Result<(String, String), TreeError> {

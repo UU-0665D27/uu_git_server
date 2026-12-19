@@ -998,6 +998,7 @@
       background: var(--green);
     }
     .issue-state-dot.closed { background: var(--danger); }
+    .issue-state-dot.merged { background: #8250df; }
     .issue-main { min-width: 0; flex: 1 1 auto; }
     .issue-title { font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
     .issue-title:hover { color: var(--accent); }
@@ -1020,6 +1021,13 @@
       background: #ffebe9;
       color: #82071e;
     }
+    .issue-badge.merged {
+      border-color: rgba(130, 80, 223, 0.4);
+      background: #fbefff;
+      color: #6639ba;
+    }
+    .pull-changes { margin-bottom: 20px; }
+    .pull-changes h2 { margin: 0 0 12px; font-size: 16px; }
     .issue-meta-line { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
     .issue-card {
       padding: 14px 16px;
